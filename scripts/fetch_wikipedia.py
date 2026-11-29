@@ -85,12 +85,14 @@ SKIP_CAT_ZH = re.compile(
     r"[财財][阀閥]|建筑|建築|大[厦廈]|[标標][志誌]|[广廣]告|文化|事故|[丑醜][闻聞]|品牌|商[标標]|"
     r"雇[员員]|[员員]工|董事|高管|创始人|創辦人|CEO|总裁|總裁|企[业業]家|吉祥物|总部大楼|總部大樓|"
     r"武器|[枪槍]械|[军軍]用|[导導][弹彈]|[战戰][机機]|[舰艦]艇|[装裝]甲|坦克|火炮|[机機][场場]|[车車]站|[桥橋]梁|[铁鐵]路[线線]|地[铁鐵][线線]|航[线線]|手[机機]|"
+    r"藏品|[馆館]藏|展品|文物|珍品|出土|[绘繪][画畫]|[书書]法|青[铜銅]|陶瓷|雕塑|碑刻|墓葬|"
     r"在[华華]外[资資]|外[资資]在[华華]|外国公司|外國公司|殖民地|"
     r"各年|年成立|年[结結][业業]|各世[纪紀]|各年代|年代成立)"
 )
 SKIP_CAT_EN = re.compile(
     r"(People by company|Lists of |stubs|categories named after|History of |Templates|"
     r"Buildings|Products|Vehicles|Weapons|Aircraft|Ships|Military|Airports|Bridges|Stations|Railway lines|"
+    r"Collections of |Artifacts|Exhibits|Paintings|Sculptures|Archaeological|"
     r"Video games|Films|Software|Characters|Employees|"
     r"Executives|Founders|Controversies|Disasters|Scandals|Brands|Logos|Mascots|"
     r"Qing dynasty|Republic of China \(1912|Imperial China|foreign companies|"
@@ -705,8 +707,9 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
             r"(person|biography|officeholder|weapon|gun|military|aircraft|ship|vehicle|automobile|train|"
             r"mobile phone|phone|software|video game|film|television|album|song|book|comic|character|"
             r"airport|station|bridge|road|railway|settlement|event|election|award|esports|football club|basketball|sports|"
+            r"artwork|artifact|painting|sculpture|chinese_artifact|"
             r"人物|艺人|藝人|政治人物|武器|[枪槍]械|[飞飛][机機]|[舰艦]船|[装裝]甲|坦克|汽[车車]|[机機][场場]|[车車]站|[桥橋]梁|"
-            r"影[视視]|[电電]影|[游遊][戏戲]|手[机機]|行政[区區]|[电電]子[竞競]技|俱[乐樂]部|球[队隊])",
+            r"影[视視]|[电電]影|[游遊][戏戲]|手[机機]|行政[区區]|[电電]子[竞競]技|俱[乐樂]部|球[队隊]|文物|藏品|[艺藝][术術]品|[书書][画畫]|青[铜銅]器|陶瓷)",
             tmpl, re.I,
         ):
             return None
