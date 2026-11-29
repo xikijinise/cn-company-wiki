@@ -70,7 +70,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/
-          git diff --cached --quiet || (git commit -m "data: weekly Wikidata & Wikipedia refresh" && git push)
+          if ! git diff --cached --quiet; then
+            git commit -m "data: weekly Wikidata & Wikipedia refresh"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          fi
 
       # 只有 main 才部署；在其他分支手动触发只用来试跑抓取（结果提交回该分支）
       - name: Assemble site
