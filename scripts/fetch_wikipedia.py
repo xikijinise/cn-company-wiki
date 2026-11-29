@@ -735,8 +735,27 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
         "建立", "创建", "創建", "创办", "創辦", "开业", "開業", "始建", "建校", "创校", "創校",
     ))) or parse_year(pick_param(en_p, ("foundation", "founded", "established", "opened")))
         or lead_founded(zh_prose, en_prose))
-    dissolved = (parse_year(pick_param(zh_p, ("defunct", "dissolved", "结业", "結業", "结束", "結束", "解散", "倒闭", "倒閉")))
-                 or parse_year(pick_param(en_p, ("defunct", "dissolved"))))
+    dissolved: int | bool | None = (
+        parse_year(pick_param(zh_p, ("defunct", "dissolved", "结业", "結業", "结束", "結束", "解散", "倒闭", "倒閉", "停业", "停業", "停运", "停運")))
+        or parse_year(pick_param(en_p, ("defunct", "dissolved")))
+    )
+    if dissolved is None:
+        m_dz = re.search(
+            r"(?:于|於)\s*(1[6-9]\d{2}|20[0-2]\d)\s*年(?:\d{1,2}月(?:\d{1,2}日)?)?(?:结业|結業|倒闭|倒閉|解散|停业|停業|停运|停運|关闭|關閉|破产|破產|注销|註銷|停止运营|停止營運)|"
+            r"(1[6-9]\d{2}|20[0-2]\d)\s*年(?:\d{1,2}月(?:\d{1,2}日)?)?(?:正式)?(?:结业|結業|倒闭|倒閉|解散|停业|停業|停运|停運|关闭|關閉|破产|破產|注销|註銷|停止运营|停止營運)",
+            zh_prose,
+        )
+        m_de = re.search(
+            r"\b(?:defunct|dissolved|ceased operations|shut down|closed|liquidated|bankrupt)\s+(?:in\s+)?(1[6-9]\d{2}|20[0-2]\d)\b",
+            en_prose, re.I,
+        )
+        if m_dz:
+            dissolved = int(m_dz.group(1) or m_dz.group(2))
+        elif m_de:
+            dissolved = int(m_de.group(1))
+        elif re.search(r"(?:已结业|已結業|已倒闭|已倒閉|已解散|已停业|已停業|已停运|已停運|已关闭|已關閉|已破产|已破產|停止运营|停止營運)", zh_prose) or \
+                re.search(r"\b(?:was a defunct|is a defunct|was a former|ceased operations|shut down)\b", en_prose, re.I):
+            dissolved = True
 
     # 总部文本
     hq_zh_raw = pick_param(zh_p, ("hq_location", "hq_location_city", "headquarters", "location", "location_city",
@@ -792,8 +811,7 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
     succ_name = parse_successor(succ_raw) if succ_raw else None
     is_defunct_cat = any(DEFUNCT_CAT_RE.search(c) for c in all_cats)
     if dissolved is None and not succ_name and is_defunct_cat:
-        # 明确在已结业分类里但未解析出年份时，不捏造年份，保持 null
-        pass
+        dissolved = True
 
     rec: dict = {
         "id": key,

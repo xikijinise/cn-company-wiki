@@ -104,7 +104,8 @@ const isQid = (id) => /^Q\d+$/.test(id || "");
 // 后继标签：后继也收录了就在列表页搜索它，否则打开它的 Wikidata 或维基百科页面
 function successorTag(c) {
   const s = c.successor;
-  const text = (s.kind === "merged" ? `已并入 ${s.name}` : `后继：${s.name}`) + (c.dissolved != null ? `（${c.dissolved}）` : "");
+  const yr = typeof c.dissolved === "number" ? `（${c.dissolved}）` : "";
+  const text = (s.kind === "merged" ? `已并入 ${s.name}` : `后继：${s.name}`) + yr;
   if (s.here) {
     return `<a class="tag gone succ" href="${esc("./#" + new URLSearchParams({ q: s.name, status: "all" }))}" title="在列表中查看 ${esc(s.name)}">${esc(text)}</a>`;
   }
@@ -118,10 +119,15 @@ function successorTag(c) {
 function row(c) {
   const name = c.zh || c.en || c.id;
   const en = c.zh && c.en ? `<span class="en">${esc(c.en)}</span>` : "";
+  const goneTag = c.successor
+    ? successorTag(c)
+    : c.dissolved != null
+      ? `<span class="tag gone">${typeof c.dissolved === "number" ? `已解散 ${c.dissolved}` : "已解散 / 停运"}</span>`
+      : "";
   const tags = (c.type && c.type !== "企业" ? `<span class="tag kind">${esc(c.type)}</span>` : "") +
     (c.hmt && c.province ? `<span class="tag kind">${esc(shortProvince(c.province))}</span>` : "") +
     (c.listed ? `<span class="tag listed">上市</span>` : "") +
-    (c.successor ? successorTag(c) : c.dissolved != null ? `<span class="tag gone">已解散 ${c.dissolved}</span>` : "");
+    goneTag;
   const meta = [
     c.hq && esc(c.hq),
     c.founded && `${c.founded} 年成立`,

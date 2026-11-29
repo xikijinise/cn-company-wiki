@@ -52,13 +52,14 @@ for _, _prov, _city in fw.CITY_ALIASES:
 SYSTEM_PROMPT = """你是一个严谨的中国企业与机构数据清洗助手。
 你会收到一批来自维基百科的条目（含 id、名称、现有总部、导言摘要）。
 请对每条做出判断，并严格返回一个 JSON 数组，每个元素格式如下：
-{"id":"...","keep":true/false,"type":"企业|教育机构|医院|博物馆|图书馆|品牌|网站|政府机构|研究机构|文化遗产","province":"标准省级行政区全称或null","city":"标准地级市全称或null","founded":整数年份或null,"industry":["行业1","行业2"]}
+{"id":"...","keep":true/false,"type":"企业|教育机构|医院|博物馆|图书馆|品牌|网站|政府机构|研究机构|文化遗产","province":"标准省级行政区全称或null","city":"标准地级市全称或null","founded":整数年份或null,"dissolved":整数年份或true或null,"industry":["行业1","行业2"]}
 
 规则：
 1. keep=false 的情况：文物/展品/画作、武器/军备/车型/手机型号、人物、历史事件/概念/列表、桥梁/道路/机场/车站/单纯建筑、体育/电竞俱乐部。博物馆/医院/学校/企业本体 keep=true。
 2. province 必须是标准全称（如 北京市、广东省、江苏省、广西壮族自治区、香港特别行政区、台湾省），无法确定填 null；港澳台的 city 必须填 null，直辖市 city 同 province。
-3. industry 最多 2 个简短中文行业词（非企业可填 []）。
-4. 只输出合法 JSON 数组，不要输出任何额外解释或 markdown 代码块。"""
+3. dissolved：若该企业/机构已关闭、停运、倒闭、解散或注销（即使维基导言未及时更新），填关闭年份整数；确定已关闭但年份不详填 true；仍存续或不确定填 null。
+4. industry 最多 2 个简短中文行业词（非企业可填 []）。
+5. 只输出合法 JSON 数组，不要输出任何额外解释或 markdown 代码块。"""
 
 
 def fetch_extracts(records: list[dict]) -> dict[str, str]:
@@ -184,8 +185,19 @@ def validate_entry(raw: dict) -> dict | None:
     founded = raw.get("founded")
     if isinstance(founded, str) and re.match(r"^\d{4}$", founded.strip()):
         founded = int(founded.strip())
-    if not isinstance(founded, int) or not (1600 <= founded <= 2030):
+    if not isinstance(founded, int) or isinstance(founded, bool) or not (1600 <= founded <= 2030):
         founded = None
+
+    dissolved = raw.get("dissolved")
+    if isinstance(dissolved, str) and re.match(r"^\d{4}$", dissolved.strip()):
+        dissolved = int(dissolved.strip())
+    if isinstance(dissolved, bool):
+        dissolved = True if dissolved else None
+    elif isinstance(dissolved, int):
+        if not (1600 <= dissolved <= 2030):
+            dissolved = None
+    else:
+        dissolved = None
 
     ind_raw = raw.get("industry")
     industry: list[str] = []
@@ -202,6 +214,7 @@ def validate_entry(raw: dict) -> dict | None:
         "province": prov,
         "city": city,
         "founded": founded,
+        "dissolved": dissolved,
         "industry": industry,
     }
 
@@ -219,7 +232,7 @@ def save_cache(cache: dict[str, dict]) -> None:
 
 def apply_cache(records: list[dict], cache: dict[str, dict]) -> tuple[list[dict], dict[str, int]]:
     out: list[dict] = []
-    stats = {"dropped": 0, "retyped": 0, "prov_added": 0, "city_added": 0, "founded_added": 0, "ind_added": 0}
+    stats = {"dropped": 0, "retyped": 0, "prov_added": 0, "city_added": 0, "founded_added": 0, "dissolved_added": 0, "ind_added": 0}
     for c in records:
         ai = cache.get(c["id"])
         if not ai:
@@ -245,6 +258,9 @@ def apply_cache(records: list[dict], cache: dict[str, dict]) -> tuple[list[dict]
         if rec.get("founded") is None and ai.get("founded") is not None:
             rec["founded"] = ai["founded"]
             stats["founded_added"] += 1
+        if rec.get("dissolved") is None and ai.get("dissolved") is not None:
+            rec["dissolved"] = ai["dissolved"]
+            stats["dissolved_added"] += 1
         if not rec.get("industry") and ai.get("industry"):
             rec["industry"] = ai["industry"]
             stats["ind_added"] += 1
