@@ -80,12 +80,12 @@ async function loadData(name = "companies.json") {
 // 省份名去掉「省 / 市 / 自治区 / 特别行政区」等后缀，用于紧凑显示
 const shortProvince = (p) => p.replace(/(壮族|回族|维吾尔)?自治区$|特别行政区$|省$|市$/, "");
 
-// 「含港澳台」「含教育机构」「含公共机构」开关：默认关闭，各页共用，记在本浏览器里
-const PUB_TYPES = new Set(["医院", "博物馆", "图书馆"]);
+// 「含港澳台」「含教育机构」「含其他机构」开关：默认关闭（默认只看中国大陆企业），各页共用
+const isOtherOrg = (c) => Boolean(c.type && c.type !== "企业" && c.type !== "教育机构");
 const SCOPES = {
   hmt: (c) => c.hmt,
   edu: (c) => c.type === "教育机构",
-  pub: (c) => PUB_TYPES.has(c.type),
+  pub: isOtherOrg,
 };
 const scope = {};
 for (const k in SCOPES) scope[k] = (() => { try { return localStorage.getItem("cnwiki." + k) === "1"; } catch { return false; } })();

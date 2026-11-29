@@ -23,10 +23,10 @@
     <div class="maptoggle">
       <label class="chk" title="默认只显示中国大陆"><input type="checkbox" id="hmt"> 含港澳台</label>
       <label class="chk" title="学校等，默认不显示"><input type="checkbox" id="edu"> 含教育机构</label>
-      <label class="chk" title="医院、博物馆、图书馆，默认不显示"><input type="checkbox" id="pub"> 含公共机构</label>
+      <label class="chk" title="医院、博物馆、图书馆、品牌、网站、政府/研究机构等，默认不显示"><input type="checkbox" id="pub"> 含其他机构</label>
     </div>
     <div id="map" class="map"></div>
-    <p class="hint" id="hint">按总部（或所在地）所在省份统计；港澳台、教育机构、公共机构（医院/博物馆/图书馆）默认不显示，勾选右上角的选项即可加入。</p>
+    <p class="hint" id="hint">按总部（或所在地）所在省份统计；默认仅显示中国大陆企业，港澳台、教育机构与其他机构可在右上角勾选加入。</p>
   </section>
   <aside class="card rank" aria-label="省份排行">
     <h2>省份排行</h2>
@@ -40,7 +40,7 @@
   <p><a href="https://github.com/xikijinise/cn-company-wiki">GitHub 源码</a></p>
 </footer>
 <script src="vendor/echarts.custom.min.js" defer></script>
-<script src="common.js?v=4" defer></script>
-<script src="map.js?v=4" defer></script>
+<script src="common.js?v=5" defer></script>
+<script src="map.js?v=5" defer></script>
 </body>
 </html>

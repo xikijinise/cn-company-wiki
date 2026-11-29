@@ -2,23 +2,30 @@
 """合并 Wikidata（data/companies.json）与 Wikipedia（data/companies-wp.json）双源数据，
 输出 data/companies-merged.json。
 
-合并规则：
+合并与补全规则：
 1. 按 QID、zhwiki URL、enwiki URL 去重对齐；
-2. 结构化字段（website / founded / dissolved / successor / city / hq / type）优先取 Wikidata，缺失时用 Wikipedia 补齐；
-3. province 优先取 Wikidata，缺失时用 Wikipedia 地域分类/信息框补齐；
-4. industry 取两者并集（最多 3 个）；listed 取逻辑或；
-5. 同时保留两个数据源的独有条目，最大化中国企业覆盖率。
+2. 清洗所有畸形官网链接（如截断 {{dead 等模板残片）；
+3. 对缺失 province / city 但有 hq 的条目，用修复后的地名匹配器补齐省市；
+4. 对 Wikipedia 独有但带 QID 且仍缺官网 / 省市 / 成立年份的条目，按 QID 批量向 QLever（Wikidata）
+   反查补全 P856 / P571 / P576 / P414 / P159 / P131（网络不可用时自动降级跳过）；
+5. 结构化字段优先取 Wikidata，缺失时用 Wikipedia 补齐；industry 取并集（最多 3 个）；listed 取逻辑或。
 """
 
 from __future__ import annotations
 
 import json
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import fetch_companies as fc
+import fetch_wikipedia as fw
+
 WD_PATH = ROOT / "data" / "companies.json"
 WP_PATH = ROOT / "data" / "companies-wp.json"
 OUT_PATH = ROOT / "data" / "companies-merged.json"
@@ -28,6 +35,29 @@ def norm_url(u: str | None) -> str | None:
     if not u:
         return None
     return unquote(u).rstrip("/")
+
+
+def sanitize_record(c: dict) -> dict:
+    """清洗官网、用修复后的地名匹配器补齐有 hq 但缺省市的条目。"""
+    rec = dict(c)
+    if rec.get("website"):
+        cleaned = fw.clean_url(rec["website"])
+        rec["website"] = cleaned if (cleaned and not fw.NOT_OFFICIAL.search((fw.urlparse(cleaned).hostname or "").lower())) else None
+    is_hmt = bool(rec.get("hmt"))
+    hq = rec.get("hq")
+    if hq and (not rec.get("province") or (not is_hmt and not rec.get("city"))):
+        p, ci = fw.match_location(hq, allow_hmt=True)
+        if p:
+            if not rec.get("province"):
+                if (is_hmt and p in fw.HMT_PROVINCES) or (not is_hmt and p not in fw.HMT_PROVINCES):
+                    rec["province"] = p
+                    if not is_hmt and ci:
+                        rec["city"] = ci
+            elif not is_hmt and not rec.get("city") and p == rec["province"] and ci:
+                rec["city"] = ci
+    if is_hmt:
+        rec["city"] = None
+    return rec
 
 
 def merge_pair(wd: dict, wp: dict) -> dict:
@@ -63,18 +93,137 @@ def merge_pair(wd: dict, wp: dict) -> dict:
         rec["successor"] = dict(succ)
     if is_hmt:
         rec["hmt"] = True
-    return rec
+    return sanitize_record(rec)
+
+
+def enrich_qids_from_wikidata(records: list[dict], wd_ids: set[str]) -> None:
+    """对 Wikipedia 独有但带 QID 的条目，按 QID 向 QLever 补拉官网 / 成立年 / 省市 / 上市。"""
+    targets = [
+        c for c in records
+        if c["id"].startswith("Q") and c["id"] not in wd_ids
+        and (not c.get("website") or not c.get("province") or (not c.get("hmt") and not c.get("city")) or c.get("founded") is None)
+    ]
+    if not targets:
+        return
+    print(f"Enriching {len(targets)} Wikipedia-only QIDs from Wikidata (QLever)…", file=sys.stderr, flush=True)
+    by_id = {c["id"]: c for c in targets}
+    qids = list(by_id)
+
+    sites: dict[str, dict[str, tuple[bool, frozenset[str], bool]]] = {}
+    locs: dict[str, tuple[str, str | None, int]] = {}
+    basics: dict[str, dict] = {}
+
+    prov_vals = " ".join("wd:" + q for q in {**fc.PROVINCES, **fc.REGIONS})
+    city_vals = " ".join("wd:" + q for q in fc.CITY_CLASSES)
+
+    for i in range(0, len(qids), 1500):
+        chunk = qids[i:i + 1500]
+        vals = " ".join("wd:" + q for q in chunk)
+        try:
+            # 1) 官网 P856
+            q_site = fc.PREFIXES + f"""
+            SELECT ?c ?site ?rank ?lang ?end WHERE {{
+              VALUES ?c {{ {vals} }}
+              ?c p:P856 ?st . ?st ps:P856 ?site ; wikibase:rank ?rank .
+              FILTER(?rank != wikibase:DeprecatedRank)
+              OPTIONAL {{ ?st pq:P407 ?lang }}
+              OPTIONAL {{ ?st pq:P582 ?end }}
+            }}"""
+            for r in fc.sparql(q_site):
+                u = fw.clean_url(r["site"]["value"])
+                if not u:
+                    continue
+                slot = sites.setdefault(fc.qid(r["c"]["value"]), {})
+                pref, langs, ended = slot.get(u, (False, frozenset(), False))
+                lang = r.get("lang", {}).get("value")
+                slot[u] = (pref or r["rank"]["value"].endswith("PreferredRank"),
+                           langs | {fc.qid(lang)} if lang else langs, ended or "end" in r)
+
+            # 2) 成立 / 解散 / 上市
+            q_basic = fc.PREFIXES + f"""
+            SELECT ?c ?inception ?dissolved ?exch WHERE {{
+              VALUES ?c {{ {vals} }}
+              OPTIONAL {{ ?c wdt:P571 ?inception }}
+              OPTIONAL {{ ?c wdt:P576 ?dissolved }}
+              OPTIONAL {{ ?c wdt:P414 ?exch }}
+            }}"""
+            for r in fc.sparql(q_basic):
+                cid = fc.qid(r["c"]["value"])
+                b = basics.setdefault(cid, {"founded": None, "dissolved": None, "listed": False})
+                for src_k, dst_k in (("inception", "founded"), ("dissolved", "dissolved")):
+                    y = fc.year(r.get(src_k, {}).get("value"))
+                    if y is not None and (b[dst_k] is None or y < b[dst_k]):
+                        b[dst_k] = y
+                if "exch" in r:
+                    b["listed"] = True
+
+            # 3) 省市定位
+            q_loc = fc.PREFIXES + f"""
+            SELECT DISTINCT ?c ?prov ?city ?cityLabel WHERE {{
+              VALUES ?c {{ {vals} }}
+              ?c wdt:P159|wdt:P131 ?loc .
+              VALUES ?prov {{ {prov_vals} }}
+              ?loc wdt:P131* ?prov .
+              OPTIONAL {{
+                ?loc wdt:P131* ?city . ?city wdt:P31 ?cityClass . VALUES ?cityClass {{ {city_vals} }}
+                ?city rdfs:label ?cityLabel FILTER(LANG(?cityLabel) IN ("zh-cn", "zh-hans", "zh"))
+              }}
+            }}"""
+            for r in fc.sparql(q_loc):
+                cid = fc.qid(r["c"]["value"])
+                prov = fc.qid(r["prov"]["value"])
+                pname = fc.PROVINCES.get(prov) or fc.REGIONS[prov]
+                label = r.get("cityLabel", {})
+                city = pname if prov in fc.MUNICIPALITIES else None if prov in fc.REGIONS else label.get("value")
+                rank = -1 if prov in fc.MUNICIPALITIES or prov in fc.REGIONS else (fc.ZH_ORDER.index(label["xml:lang"]) if city else 99)
+                if city and "city" in r and fc.qid(r["city"]["value"]) in fc.CITY_DEMOTE:
+                    rank += len(fc.ZH_ORDER)
+                if cid not in locs or rank < locs[cid][2]:
+                    locs[cid] = (pname, city, rank)
+        except Exception as e:
+            print(f"  QLever enrich chunk {i} skipped: {e}", file=sys.stderr)
+            break
+
+    n_web = n_loc = n_yr = 0
+    for cid, c in by_id.items():
+        if not c.get("website") and cid in sites:
+            picked = fc.pick_site(sites[cid])
+            if picked:
+                c["website"] = picked
+                n_web += 1
+        b = basics.get(cid)
+        if b:
+            if c.get("founded") is None and b["founded"] is not None:
+                c["founded"] = b["founded"]
+                n_yr += 1
+            if c.get("dissolved") is None and b["dissolved"] is not None:
+                c["dissolved"] = b["dissolved"]
+            if b["listed"]:
+                c["listed"] = True
+        if cid in locs:
+            pname, city, _ = locs[cid]
+            is_hmt = bool(c.get("hmt"))
+            ok = (is_hmt and pname in fw.HMT_PROVINCES) or (not is_hmt and pname not in fw.HMT_PROVINCES)
+            if ok:
+                if not c.get("province"):
+                    c["province"] = pname
+                    n_loc += 1
+                if not is_hmt and not c.get("city") and city and c["province"] == pname:
+                    c["city"] = city
+    print(f"  Enriched: +{n_web} websites, +{n_loc} provinces, +{n_yr} founded years", file=sys.stderr, flush=True)
 
 
 def main() -> int:
+    t0 = time.time()
     if not WD_PATH.exists() or not WP_PATH.exists():
         print("Need both data/companies.json and data/companies-wp.json to merge.", file=sys.stderr)
         return 1
 
     wd_payload = json.loads(WD_PATH.read_text(encoding="utf-8"))
     wp_payload = json.loads(WP_PATH.read_text(encoding="utf-8"))
-    wd_list = wd_payload["companies"]
-    wp_list = wp_payload["companies"]
+    wd_list = [sanitize_record(c) for c in wd_payload["companies"]]
+    wp_list = [sanitize_record(c) for c in wp_payload["companies"]]
+    wd_ids = {c["id"] for c in wd_list}
 
     merged: list[dict] = [dict(c) for c in wd_list]
     by_qid: dict[str, int] = {}
@@ -124,6 +273,9 @@ def main() -> int:
                 by_en[en_u] = new_idx
             added += 1
 
+    # 用 Wikidata QLever 反查补全 Wikipedia 独有条目的官网、省市、成立年
+    enrich_qids_from_wikidata(merged, wd_ids)
+
     merged.sort(key=lambda x: (x.get("zh") or x.get("en") or x["id"], x["id"]))
 
     ids = {x["id"] for x in merged}
@@ -142,7 +294,7 @@ def main() -> int:
         "companies": merged,
     }
     OUT_PATH.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"Merged: wd={len(wd_list)}, wp={len(wp_list)}, matched={matched}, wp_only_added={added} -> total={len(merged)}",
+    print(f"Merged in {time.time() - t0:.0f}s: wd={len(wd_list)}, wp={len(wp_list)}, matched={matched}, wp_only_added={added} -> total={len(merged)}",
           file=sys.stderr)
     return 0
 

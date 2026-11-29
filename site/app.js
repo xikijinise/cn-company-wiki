@@ -125,7 +125,7 @@ function renderStats() {
     `有官网 <b>${n((c) => c.website)}</b> · 上市 <b>${n((c) => c.listed)}</b> · 有英文维基 <b>${n((c) => c.enwiki)}</b>` +
     (scope.hmt ? ` · 其中港澳台 <b>${n((c) => c.hmt)}</b>` : "") +
     (scope.edu ? ` · 其中教育机构 <b>${n((c) => c.type === "教育机构")}</b>` : "") +
-    (scope.pub ? ` · 其中公共机构 <b>${n((c) => PUB_TYPES.has(c.type))}</b>` : "");
+    (scope.pub ? ` · 其中其他机构 <b>${n(isOtherOrg)}</b>` : "");
 }
 
 function renderGenerated(data) {

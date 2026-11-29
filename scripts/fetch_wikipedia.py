@@ -177,14 +177,18 @@ def load_geo_index() -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]
     china = json.loads((GEO_DIR / "china.json").read_text(encoding="utf-8"))
     prov_aliases: dict[str, str] = {}
     for feat in china["features"]:
-        name = feat["properties"]["name"]
+        name = (feat.get("properties", {}).get("name") or "").strip()
+        if not name:
+            continue
         prov_aliases[name] = name
         short = re.sub(r"(壮族|回族|维吾尔)?自治区$|特别行政区$|省$|市$", "", name)
         if len(short) >= 2:
             prov_aliases[short] = name
-    # 台湾主要城市也归到台湾省
+    # 台湾 / 香港主要地名归到对应特别行政区或台湾省
     for tw in ("台北", "新北", "台中", "高雄", "台南", "新竹", "桃园", "基隆", "彰化"):
         prov_aliases[tw] = "台湾省"
+    for hk in ("九龙", "新界", "尖沙咀", "湾仔", "中环", "铜锣湾", "观塘", "葵涌"):
+        prov_aliases[hk] = "香港特别行政区"
 
     city_aliases: dict[str, tuple[str, str]] = {}
     for m in MUNICIPALITIES:
@@ -196,7 +200,9 @@ def load_geo_index() -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]
             continue
         geo = json.loads(p.read_text(encoding="utf-8"))
         for feat in geo["features"]:
-            cname = feat["properties"]["name"]
+            cname = (feat.get("properties", {}).get("name") or "").strip()
+            if not cname:
+                continue
             city_aliases[cname] = (prov, cname)
             short = re.sub(r"(市|地区|盟|林区|自治州)$", "", cname)
             if len(short) >= 2 and short not in prov_aliases:
@@ -210,13 +216,21 @@ def load_geo_index() -> tuple[list[tuple[str, str]], list[tuple[str, str, str]]]
 PROV_ALIASES, CITY_ALIASES = load_geo_index()
 EN_LOC_KEYS = sorted(EN_LOC_MAP.keys(), key=len, reverse=True)
 EN_LOC_RE = re.compile(r"\b(" + "|".join(re.escape(k) for k in EN_LOC_KEYS) + r")\b", re.I)
+# 去掉「广东道」「南京路」等以省/市命名的道路，避免香港广东道误判为广东省
+ROAD_NAME_RE = re.compile(r"[\u4e00-\u9fff]{2,3}[道路街](?=[0-9零一二三四五六七八九十东东西南北中]|号|號|$|\s)")
 
 
 def match_location(text: str, allow_hmt: bool = True) -> tuple[str | None, str | None]:
     """从中文或英文文本中识别 (province, city)。"""
     if not text:
         return None, None
-    s = text.translate(T2S_MAP)
+    s = ROAD_NAME_RE.sub("", text.translate(T2S_MAP))
+    # 若文本明确带香港/澳门/台湾字样且允许港澳台，先认港澳台（避免香港地址里的路名或分部干扰）
+    if allow_hmt:
+        for kw, prov in (("香港", "香港特别行政区"), ("九龙", "香港特别行政区"), ("澳门", "澳门特别行政区"),
+                         ("台湾", "台湾省"), ("台北", "台湾省"), ("新北", "台湾省"), ("台中", "台湾省"), ("高雄", "台湾省")):
+            if kw in s and not any(m in s for m in ("中国大陆", "广东省", "北京市", "上海市", "深圳市", "广州市")):
+                return prov, None
     # 先匹配城市（精度更高）
     for alias, prov, city in CITY_ALIASES:
         if not allow_hmt and prov in HMT_PROVINCES:
@@ -408,6 +422,8 @@ NOT_OFFICIAL = re.compile(
 
 def clean_url(u: str) -> str | None:
     u = u.strip().strip("<>\"'")
+    # 截断模板残片、全角括号、空白、管道符、以及被百分号编码的中文括号（如 %EF%BC%88）
+    u = re.split(r"[\s{}\[\]<>（）()\"'|]|%EF%BC%8[89]", u, maxsplit=1, flags=re.I)[0].rstrip(".,;:")
     m = re.match(r"(https?://.+?)(?=(?<![/=])https?://|$)", u, re.I)
     if m:
         u = m.group(1)
@@ -415,8 +431,10 @@ def clean_url(u: str) -> str | None:
         u = "http://" + u
     else:
         return None
+    if len(u) > 200 or any(ord(ch) > 127 for ch in u):
+        return None
     host = urlparse(u).hostname
-    return u if host and "." in host else None
+    return u if host and "." in host and not re.search(r"[{}\[\]<>]", host) else None
 
 
 def extract_infobox(wikitext: str) -> tuple[str, dict[str, str]]:
@@ -606,19 +624,26 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
     zh_tmpl, zh_p = extract_infobox(zh_wt) if zh_wt else ("", {})
     en_tmpl, en_p = extract_infobox(en_wt) if en_wt else ("", {})
 
-    # 如果两边都没有任何信息框且标题不在明确的公司/机构分类中，跳过明显的非机构条目（如概念/人物）
+    # 如果两边都没有任何信息框，只保留标题明确是企业/机构的条目，剔除概念词条（如 AI tiger）
     all_cats = zh_meta.get("cats", set()) | en_meta.get("cats", set())
     if not zh_p and not en_p:
-        if not any(re.search(r"(公司|企业|企業|院校|大学|大學|图书馆|圖書館|医院|醫院|博物馆|博物館|Companies of |Universities|Libraries|Hospitals|Museums)", c, re.I) for c in all_cats):
+        t_chk = (zh_item["title"] if zh_item else "") or (en_item["title"] if en_item else "")
+        if not re.search(
+            r"(公司|集团|集團|企业|企業|银行|銀行|证券|證券|保险|保險|航空|医院|醫院|大学|大學|学院|學院|"
+            r"博物馆|博物館|图书馆|圖書館|出版社|制药|製藥|科技|电子|電子|汽车|汽車|能源|电力|電力|石油|化工|钢铁|鋼鐵|"
+            r"Limited|Ltd\.?|Corp\.?|Inc\.?|Group|Holdings|Bank|Airlines|University|Hospital|Museum|Library)$",
+            clean_title(t_chk), re.I,
+        ):
             return None
 
-    # 排除非机构信息框（人物、武器、交通工具、机场、桥梁、影视、游戏、手机、行政区等）
+    # 排除非机构信息框（人物、武器、交通工具、机场、桥梁、影视、游戏、手机、行政区、电竞/体育俱乐部等）
     for tmpl in (zh_tmpl, en_tmpl):
         if re.search(
             r"(person|biography|officeholder|weapon|gun|military|aircraft|ship|vehicle|automobile|train|"
             r"mobile phone|phone|software|video game|film|television|album|song|book|comic|character|"
-            r"airport|station|bridge|road|railway|settlement|event|election|award|"
-            r"人物|艺人|藝人|政治人物|武器|[枪槍]械|[飞飛][机機]|[舰艦]船|[装裝]甲|坦克|汽[车車]|[机機][场場]|[车車]站|[桥橋]梁|影[视視]|[电電]影|[游遊][戏戲]|手[机機]|行政[区區])",
+            r"airport|station|bridge|road|railway|settlement|event|election|award|esports|football club|basketball|sports|"
+            r"人物|艺人|藝人|政治人物|武器|[枪槍]械|[飞飛][机機]|[舰艦]船|[装裝]甲|坦克|汽[车車]|[机機][场場]|[车車]站|[桥橋]梁|"
+            r"影[视視]|[电電]影|[游遊][戏戲]|手[机機]|行政[区區]|[电電]子[竞競]技|俱[乐樂]部|球[队隊])",
             tmpl, re.I,
         ):
             return None
