@@ -55,6 +55,15 @@ jobs:
         continue-on-error: true
         run: python scripts/merge_sources.py
 
+      - name: AI enrich & clean (optional)
+        if: github.event_name == 'schedule' || inputs.refresh
+        continue-on-error: true
+        env:
+          AI_API_KEY: ${{ secrets.AI_API_KEY }}
+          AI_BASE_URL: ${{ vars.AI_BASE_URL }}
+          AI_MODEL: ${{ vars.AI_MODEL }}
+        run: python scripts/ai_enrich.py
+
       - name: Commit refreshed data
         if: github.event_name == 'schedule' || inputs.refresh
         run: |
