@@ -618,6 +618,69 @@ LISTED_CAT_RE = re.compile(r"(上市公司|股票|交易所|上交所|深交所|
 DEFUNCT_CAT_RE = re.compile(r"(已结业|已結業|已解散|已倒闭|已倒閉|已消失|Defunct companies|Former companies)", re.I)
 
 
+LEAD_YEAR_ZH = re.compile(
+    r"(?:成立|创立|創立|创办|創辦|始建|创建|創建|组建|組建|设立|設立|开业|開業)[于於]\s*(1[6-9]\d{2}|20[0-2]\d)\s*年|"
+    r"(1[6-9]\d{2}|20[0-2]\d)\s*年(?:\d{1,2}月(?:\d{1,2}日)?)?(?:成立|创立|創立|创办|創辦|组建|組建|建立|开业|開業|注册成立|註冊成立)"
+)
+LEAD_YEAR_EN = re.compile(
+    r"\b(?:founded|established|formed|incorporated)\s+(?:in\s+|on\s+)?(?:[A-Z][a-z]+\s+\d{1,2},?\s+|\d{1,2}\s+[A-Z][a-z]+\s+)?(1[6-9]\d{2}|20[0-2]\d)\b",
+    re.I,
+)
+LEAD_LOC_ZH = re.compile(
+    r"(?:总部(?:位于|位於|设于|設於|设在|設在|在)|注册地(?:位于|位於|在)|位于|位於|坐落[于於]|地处|地處)\s*([^，。；、\n（）()]{2,24})"
+)
+LEAD_LOC_EN = re.compile(
+    r"\b(?:headquartered|based|located)\s+in\s+([^.;\n()]{2,45})",
+    re.I,
+)
+
+
+def extract_lead_prose(wikitext: str) -> str:
+    """去掉导言里的信息框模板，返回第一段纯文本。"""
+    if not wikitext:
+        return ""
+    s = re.sub(r"<!--.*?-->|<ref[^>/]*/>|<ref.*?</ref>", "", wikitext, flags=re.S | re.I)
+    # 剥离顶层模板块（包括信息框、消歧义、维护标签等）
+    out: list[str] = []
+    depth = 0
+    i = 0
+    while i < len(s):
+        if s[i:i + 2] == "{{":
+            depth += 1
+            i += 2
+        elif s[i:i + 2] == "}}" and depth > 0:
+            depth -= 1
+            i += 2
+        else:
+            if depth == 0:
+                out.append(s[i])
+            i += 1
+    return strip_wikitext("".join(out))[:800]
+
+
+def lead_founded(zh_prose: str, en_prose: str) -> int | None:
+    if zh_prose:
+        m = LEAD_YEAR_ZH.search(zh_prose)
+        if m:
+            return int(m.group(1) or m.group(2))
+    if en_prose:
+        m = LEAD_YEAR_EN.search(en_prose)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def lead_location(zh_prose: str, en_prose: str, allow_hmt: bool) -> tuple[str | None, str | None]:
+    for prose, pat in ((zh_prose, LEAD_LOC_ZH), (en_prose, LEAD_LOC_EN)):
+        if not prose:
+            continue
+        for m in pat.finditer(prose):
+            p, c = match_location(m.group(1), allow_hmt=allow_hmt)
+            if p:
+                return p, c
+    return None, None
+
+
 def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: dict, en_meta: dict) -> dict | None:
     zh_wt = zh_item["wikitext"] if zh_item else ""
     en_wt = en_item["wikitext"] if en_item else ""
@@ -656,15 +719,19 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
     if not zh_name and not en_name:
         return None
 
+    zh_prose = extract_lead_prose(zh_wt)
+    en_prose = extract_lead_prose(en_wt)
+
     # 官网：优先中文信息框，再英文信息框
     website = parse_website(zh_p, zh_wt) or parse_website(en_p, en_wt)
 
-    # 成立 / 结业年份
+    # 成立 / 结业年份（信息框优先，缺失时从导言正文提取）
     founded = (parse_year(pick_param(zh_p, (
         "foundation", "founded", "established", "opened",
         "成立", "成立时间", "成立時間", "成立日期", "创立", "創立", "创立时间", "創立時間",
         "建立", "创建", "創建", "创办", "創辦", "开业", "開業", "始建", "建校", "创校", "創校",
-    ))) or parse_year(pick_param(en_p, ("foundation", "founded", "established", "opened"))))
+    ))) or parse_year(pick_param(en_p, ("foundation", "founded", "established", "opened")))
+        or lead_founded(zh_prose, en_prose))
     dissolved = (parse_year(pick_param(zh_p, ("defunct", "dissolved", "结业", "結業", "结束", "結束", "解散", "倒闭", "倒閉")))
                  or parse_year(pick_param(en_p, ("defunct", "dissolved"))))
 
@@ -681,7 +748,7 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
     mainland_hint = zh_meta.get("mainland_hint", False) or en_meta.get("mainland_hint", False)
     is_hmt = bool(hmt_hints) and not mainland_hint
 
-    # 省市识别：先看信息框总部，再看分类名，再兜底港澳台标记
+    # 省市识别：信息框总部 -> 导言正文 -> 分类名 -> 港澳台兜底
     province = city = None
     for text in (hq_zh, hq_en):
         if text:
@@ -692,6 +759,10 @@ def build_record(key: str, zh_item: dict | None, en_item: dict | None, zh_meta: 
                 if (is_hmt and p in HMT_PROVINCES) or (not is_hmt and p not in HMT_PROVINCES):
                     province, city = p, c
                     break
+    if not province:
+        p, c = lead_location(zh_prose, en_prose, allow_hmt=is_hmt)
+        if p:
+            province, city = p, c
     if not province:
         for cat in sorted(all_cats):
             p, c = match_location(cat, allow_hmt=is_hmt)

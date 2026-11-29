@@ -14,11 +14,13 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -213,6 +215,94 @@ def enrich_qids_from_wikidata(records: list[dict], wd_ids: set[str]) -> None:
     print(f"  Enriched: +{n_web} websites, +{n_loc} provinces, +{n_yr} founded years", file=sys.stderr, flush=True)
 
 
+EXTLINK_TMPL_RE = re.compile(
+    r"\{\{\s*(?:official website|official site|官方网站|官方網站|官网|官網)\s*\|\s*(?:1=|url=)?([^|}\n]+)",
+    re.I,
+)
+EXTLINK_BRACKET_RE = re.compile(
+    r"\[\s*(https?://[^\s\]]+)\s+[^\]\n]{0,20}(?:官方[网網]站|官[网網]|官方主[页頁]|official\s+(?:web)?site)[^\]\n]{0,20}\]",
+    re.I,
+)
+
+
+def extract_extlink_site(wikitext: str) -> str | None:
+    """只从条目「外部链接」章节（或末尾 3000 字）提取明确标注为官网的链接。"""
+    if not wikitext:
+        return None
+    m_sec = re.search(r"==\s*(?:外部[链連]接|外部[链連]結|External links)\s*==", wikitext, re.I)
+    tail = wikitext[m_sec.start():] if m_sec else wikitext[-3000:]
+    tail = re.sub(r"<!--.*?-->", "", tail, flags=re.S)
+    for pat in (EXTLINK_TMPL_RE, EXTLINK_BRACKET_RE):
+        for m in pat.finditer(tail):
+            u = fw.clean_url(m.group(1))
+            if u and not fw.NOT_OFFICIAL.search((urlparse(u).hostname or "").lower()):
+                return u
+    return None
+
+
+def fetch_extlink_batch(lang: str, titles: list[str]) -> dict[str, str]:
+    session = fw.get_session()
+    data = fw.api_get(session, lang, {
+        "action": "query",
+        "titles": "|".join(titles),
+        "prop": "revisions",
+        "rvprop": "content",
+        "rvslots": "main",
+        "redirects": "1",
+    })
+    if not data:
+        return {}
+    q = data.get("query", {})
+    alias: dict[str, str] = {}
+    for k in ("normalized", "redirects"):
+        for x in q.get(k, []):
+            alias[x["to"]] = alias.get(x["from"], x["from"])
+    found: dict[str, str] = {}
+    for p in q.get("pages", []):
+        revs = p.get("revisions")
+        if not revs:
+            continue
+        site = extract_extlink_site(revs[0].get("slots", {}).get("main", {}).get("content", ""))
+        if site:
+            orig = alias.get(p["title"], p["title"])
+            found[orig] = site
+            found[p["title"]] = site
+    return found
+
+
+def enrich_websites_from_extlinks(records: list[dict]) -> None:
+    """对信息框与 Wikidata 仍缺官网的企业，读维基百科「外部链接」章节兜底。"""
+    total_added = 0
+    for lang, field in (("zh", "zhwiki"), ("en", "enwiki")):
+        todo: dict[str, dict] = {}
+        for c in records:
+            if c.get("website") or c.get("type") != "企业" or not c.get(field):
+                continue
+            path = urlparse(c[field]).path
+            if "/wiki/" not in path:
+                continue
+            title = unquote(path.split("/wiki/", 1)[1]).replace("_", " ")
+            todo[title] = c
+        if not todo:
+            continue
+        titles = list(todo)
+        batches = [titles[i:i + 20] for i in range(0, len(titles), 20)]
+        print(f"Scanning {len(titles)} {lang}wiki External Links for missing websites…", file=sys.stderr, flush=True)
+        added = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(fetch_extlink_batch, lang, b) for b in batches]
+            for fut in as_completed(futs):
+                for title, site in fut.result().items():
+                    c = todo.get(title)
+                    if c and not c.get("website"):
+                        c["website"] = site
+                        added += 1
+        total_added += added
+        print(f"  [{lang}] +{added} websites from External Links", file=sys.stderr, flush=True)
+    if total_added:
+        print(f"  Total +{total_added} websites from External Links", file=sys.stderr, flush=True)
+
+
 def main() -> int:
     t0 = time.time()
     if not WD_PATH.exists() or not WP_PATH.exists():
@@ -273,8 +363,10 @@ def main() -> int:
                 by_en[en_u] = new_idx
             added += 1
 
-    # 用 Wikidata QLever 反查补全 Wikipedia 独有条目的官网、省市、成立年
+    # 1) 用 Wikidata QLever 反查补全 Wikipedia 独有条目的官网、省市、成立年
     enrich_qids_from_wikidata(merged, wd_ids)
+    # 2) 对 Wikidata 也没有官网的企业，读维基百科「外部链接」章节兜底
+    enrich_websites_from_extlinks(merged)
 
     merged.sort(key=lambda x: (x.get("zh") or x.get("en") or x["id"], x["id"]))
 
