@@ -271,7 +271,7 @@ def apply_cache(records: list[dict], cache: dict[str, dict]) -> tuple[list[dict]
 def main() -> int:
     parser = argparse.ArgumentParser(description="AI enrichment for Wikipedia-only entries")
     parser.add_argument("--limit", type=int, default=int(os.environ.get("AI_MAX_ITEMS", "300")))
-    parser.add_argument("--batch-size", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--apply-only", action="store_true", help="Only apply existing data/ai_cache.json")
     args = parser.parse_args()
 
