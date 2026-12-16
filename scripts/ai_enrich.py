@@ -371,7 +371,6 @@ def main() -> int:
         if todo:
             deadline = (time.monotonic() + args.max_minutes * 60) if args.max_minutes > 0 else None
             total_batches = (len(todo) + args.batch_size - 1) // args.batch_size
-            discovered_fallback = False
             consecutive_failures = 0
             for i in range(0, len(todo), args.batch_size):
                 if deadline is not None and time.monotonic() >= deadline:
@@ -391,12 +390,6 @@ def main() -> int:
                     for c in batch
                 ]
                 res = call_llm(api_key, base_url, models, req_items)
-                if not res and not is_openrouter and not discovered_fallback:
-                    discovered_fallback = True
-                    extra = [m for m in discover_models(api_key, base_url) if m not in models]
-                    if extra:
-                        models.extend(extra)
-                        res = call_llm(api_key, base_url, extra, req_items)
                 if not res:
                     consecutive_failures += 1
                     print(f"  Batch {i // args.batch_size + 1}/{total_batches} failed ({consecutive_failures}/3).",
