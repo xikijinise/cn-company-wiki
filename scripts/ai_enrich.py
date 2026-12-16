@@ -178,7 +178,7 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
                             {"role": "user", "content": user_content},
                         ],
                     },
-                    timeout=(20, 90),
+                    timeout=(20, 120),
                     stream=True,
                 )
                 if r.status_code in retryable:
@@ -194,13 +194,9 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
 
                 ctype = (r.headers.get("Content-Type") or "").lower()
                 finish_reason = None
-                stream_timed_out = False
                 if "text/event-stream" in ctype:
                     chunks: list[str] = []
                     for raw_line in r.iter_lines(decode_unicode=True):
-                        if time.monotonic() - t0 > 150:
-                            stream_timed_out = True
-                            break
                         if not raw_line:
                             continue
                         line = raw_line.strip()
@@ -230,12 +226,6 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
                 r.close()
 
                 elapsed = time.monotonic() - t0
-                if stream_timed_out:
-                    print(f"  [{model}] stream wall-clock timeout ({elapsed:.1f}s), retrying…",
-                          file=sys.stderr, flush=True)
-                    time.sleep(3 * (attempt + 1))
-                    continue
-
                 # 剥离可能的 ```json ... ``` 包裹或思考标签
                 content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
                 m = re.search(r"\[.*\]", content, flags=re.S)
@@ -379,7 +369,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AI enrichment for Wikipedia-only entries")
     parser.add_argument("--limit", type=int, default=_env_int("AI_MAX_ITEMS", 300),
                         help="Max items to process (0 = unlimited)")
-    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 20))
+    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 50))
     parser.add_argument("--max-minutes", type=int, default=_env_int("AI_MAX_MINUTES", 45),
                         help="Stop gracefully after N minutes so CI can commit progress (0 = unlimited)")
     parser.add_argument("--apply-only", action="store_true", help="Only apply existing data/ai_cache.json")
