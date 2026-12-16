@@ -138,20 +138,32 @@ def discover_models(api_key: str, base_url: str) -> list[str]:
         return []
 
 
+_LLM_SESSION: requests.Session | None = None
+
+
+def get_llm_session() -> requests.Session:
+    global _LLM_SESSION
+    if _LLM_SESSION is None:
+        _LLM_SESSION = requests.Session()
+    return _LLM_SESSION
+
+
 def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) -> list[dict] | None:
     """调用 OpenAI 兼容 chat/completions 接口（流式防超时），支持多模型回退与 JSON 提取。"""
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "HTTP-Referer": "https://github.com/xikijinise/cn-company-wiki",
-        "X-Title": "cn-company-wiki",
     }
+    if "openrouter.ai" in urlparse(base_url).netloc.lower():
+        headers["HTTP-Referer"] = "https://github.com/xikijinise/cn-company-wiki"
+        headers["X-Title"] = "cn-company-wiki"
     user_content = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-    session = fw.get_session()
+    session = get_llm_session()
+    retryable = (429, 500, 502, 503, 504, 520, 521, 522, 524)
 
     for model in models:
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 t0 = time.monotonic()
                 r = session.post(
@@ -166,11 +178,12 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
                             {"role": "user", "content": user_content},
                         ],
                     },
-                    timeout=(20, 120),
+                    timeout=(20, 90),
                     stream=True,
                 )
-                if r.status_code in (429, 502, 503, 504):
-                    print(f"  [{model}] HTTP {r.status_code}, backing off…", file=sys.stderr, flush=True)
+                if r.status_code in retryable:
+                    print(f"  [{model}] HTTP {r.status_code} ({time.monotonic() - t0:.1f}s), backing off…",
+                          file=sys.stderr, flush=True)
                     r.close()
                     time.sleep(3 * (attempt + 1))
                     continue
@@ -181,9 +194,13 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
 
                 ctype = (r.headers.get("Content-Type") or "").lower()
                 finish_reason = None
+                stream_timed_out = False
                 if "text/event-stream" in ctype:
                     chunks: list[str] = []
                     for raw_line in r.iter_lines(decode_unicode=True):
+                        if time.monotonic() - t0 > 150:
+                            stream_timed_out = True
+                            break
                         if not raw_line:
                             continue
                         line = raw_line.strip()
@@ -213,6 +230,12 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
                 r.close()
 
                 elapsed = time.monotonic() - t0
+                if stream_timed_out:
+                    print(f"  [{model}] stream wall-clock timeout ({elapsed:.1f}s), retrying…",
+                          file=sys.stderr, flush=True)
+                    time.sleep(3 * (attempt + 1))
+                    continue
+
                 # 剥离可能的 ```json ... ``` 包裹或思考标签
                 content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
                 m = re.search(r"\[.*\]", content, flags=re.S)
