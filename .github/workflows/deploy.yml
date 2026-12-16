@@ -15,6 +15,10 @@ on:
         description: "仅运行 AI 补全与清洗（跳过 Wikidata/Wikipedia 抓取）"
         type: boolean
         default: false
+      ai_limit:
+        description: "覆盖 AI_MAX_ITEMS（留空则用仓库变量）"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -66,7 +70,7 @@ jobs:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_BASE_URL: ${{ vars.AI_BASE_URL }}
           AI_MODEL: ${{ vars.AI_MODEL }}
-          AI_MAX_ITEMS: ${{ vars.AI_MAX_ITEMS }}
+          AI_MAX_ITEMS: ${{ inputs.ai_limit != '' && inputs.ai_limit || vars.AI_MAX_ITEMS }}
           AI_BATCH_SIZE: ${{ vars.AI_BATCH_SIZE }}
           AI_MAX_MINUTES: ${{ vars.AI_MAX_MINUTES }}
         run: |

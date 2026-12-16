@@ -139,7 +139,7 @@ def discover_models(api_key: str, base_url: str) -> list[str]:
 
 
 def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) -> list[dict] | None:
-    """调用 OpenAI 兼容 chat/completions 接口，支持多模型回退与 JSON 提取。"""
+    """调用 OpenAI 兼容 chat/completions 接口（流式防超时），支持多模型回退与 JSON 提取。"""
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -153,38 +153,76 @@ def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) 
     for model in models:
         for attempt in range(3):
             try:
+                t0 = time.monotonic()
                 r = session.post(
                     url,
                     headers=headers,
                     json={
                         "model": model,
                         "temperature": 0,
+                        "stream": True,
                         "messages": [
                             {"role": "system", "content": SYSTEM_PROMPT},
                             {"role": "user", "content": user_content},
                         ],
                     },
-                    timeout=120,
+                    timeout=(20, 120),
+                    stream=True,
                 )
                 if r.status_code in (429, 502, 503, 504):
                     print(f"  [{model}] HTTP {r.status_code}, backing off…", file=sys.stderr, flush=True)
+                    r.close()
                     time.sleep(3 * (attempt + 1))
                     continue
                 if r.status_code >= 400:
                     print(f"  [{model}] HTTP {r.status_code}: {r.text[:200]}", file=sys.stderr, flush=True)
+                    r.close()
                     break
-                body = r.json()
-                choice = body["choices"][0]
-                content = choice["message"].get("content") or ""
+
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                finish_reason = None
+                if "text/event-stream" in ctype:
+                    chunks: list[str] = []
+                    for raw_line in r.iter_lines(decode_unicode=True):
+                        if not raw_line:
+                            continue
+                        line = raw_line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        choices = ev.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content"):
+                            chunks.append(delta["content"])
+                        if choices[0].get("finish_reason"):
+                            finish_reason = choices[0]["finish_reason"]
+                    content = "".join(chunks)
+                else:
+                    body = r.json()
+                    choice = body["choices"][0]
+                    content = choice["message"].get("content") or ""
+                    finish_reason = choice.get("finish_reason")
+                r.close()
+
+                elapsed = time.monotonic() - t0
                 # 剥离可能的 ```json ... ``` 包裹或思考标签
                 content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
                 m = re.search(r"\[.*\]", content, flags=re.S)
                 if not m:
-                    fr = choice.get("finish_reason")
-                    print(f"  [{model}] No JSON array (finish_reason={fr}): {content[:160]}", file=sys.stderr, flush=True)
+                    print(f"  [{model}] No JSON array ({elapsed:.1f}s, finish_reason={finish_reason}): {content[:160]}",
+                          file=sys.stderr, flush=True)
                     continue
                 parsed = json.loads(m.group(0))
                 if isinstance(parsed, list):
+                    print(f"  [{model}] OK ({elapsed:.1f}s, {len(parsed)} items)", file=sys.stderr, flush=True)
                     return parsed
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"  [{model}] error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
@@ -318,7 +356,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AI enrichment for Wikipedia-only entries")
     parser.add_argument("--limit", type=int, default=_env_int("AI_MAX_ITEMS", 300),
                         help="Max items to process (0 = unlimited)")
-    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 50))
+    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 20))
     parser.add_argument("--max-minutes", type=int, default=_env_int("AI_MAX_MINUTES", 45),
                         help="Stop gracefully after N minutes so CI can commit progress (0 = unlimited)")
     parser.add_argument("--apply-only", action="store_true", help="Only apply existing data/ai_cache.json")
