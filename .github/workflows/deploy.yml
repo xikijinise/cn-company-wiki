@@ -11,6 +11,10 @@ on:
         description: "重新从 Wikidata 抓取数据"
         type: boolean
         default: true
+      ai_only:
+        description: "仅运行 AI 补全与清洗（跳过 Wikidata/Wikipedia 抓取）"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -28,14 +32,14 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Set up Python
-        if: github.event_name == 'schedule' || inputs.refresh
+        if: github.event_name == 'schedule' || inputs.refresh || inputs.ai_only
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       # 抓取失败（端点超时、结果过少）时脚本不会覆盖已有数据，沿用仓库里上一次的 companies.json
       - name: Fetch from Wikidata
-        if: github.event_name == 'schedule' || inputs.refresh
+        if: (github.event_name == 'schedule' || inputs.refresh) && !inputs.ai_only
         continue-on-error: true
         timeout-minutes: 30
         run: |
@@ -43,7 +47,7 @@ jobs:
           python scripts/fetch_companies.py
 
       - name: Fetch from Wikipedia
-        if: github.event_name == 'schedule' || inputs.refresh
+        if: (github.event_name == 'schedule' || inputs.refresh) && !inputs.ai_only
         continue-on-error: true
         timeout-minutes: 30
         run: |
@@ -51,21 +55,26 @@ jobs:
           python scripts/fetch_wikipedia.py
 
       - name: Merge Wikidata & Wikipedia
-        if: github.event_name == 'schedule' || inputs.refresh
+        if: (github.event_name == 'schedule' || inputs.refresh) && !inputs.ai_only
         continue-on-error: true
         run: python scripts/merge_sources.py
 
       - name: AI enrich & clean (optional)
-        if: github.event_name == 'schedule' || inputs.refresh
+        if: github.event_name == 'schedule' || inputs.refresh || inputs.ai_only
         continue-on-error: true
         env:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_BASE_URL: ${{ vars.AI_BASE_URL }}
           AI_MODEL: ${{ vars.AI_MODEL }}
-        run: python scripts/ai_enrich.py
+          AI_MAX_ITEMS: ${{ vars.AI_MAX_ITEMS }}
+          AI_BATCH_SIZE: ${{ vars.AI_BATCH_SIZE }}
+          AI_MAX_MINUTES: ${{ vars.AI_MAX_MINUTES }}
+        run: |
+          pip install -q -r scripts/requirements.txt
+          python scripts/ai_enrich.py
 
       - name: Commit refreshed data
-        if: github.event_name == 'schedule' || inputs.refresh
+        if: github.event_name == 'schedule' || inputs.refresh || inputs.ai_only
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
