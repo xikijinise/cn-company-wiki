@@ -11,8 +11,9 @@
   AI_BASE_URL          默认 https://openrouter.ai/api/v1
   AI_MODEL             模型名（支持逗号分隔多个备选模型；OpenRouter 下自动追加免费回退模型）
   AI_MAX_ITEMS         单次最多处理条数（默认 300；设为 0 表示不限制）
-  AI_BATCH_SIZE        每批条数（默认 10）
-  AI_CONCURRENCY       并发请求数（默认 4）
+  AI_BATCH_SIZE        每批条数（默认 50，按次计费网关可在 <128K 输入内尽量合批省次数）
+  AI_CONCURRENCY       并发请求数（默认 1，单线程串行防触发风控）
+  AI_SLEEP_SECONDS     串行每批间隔秒数（默认 2.0）
   AI_MAX_MINUTES       单次运行最长分钟数（默认 45；设为 0 表示不限制，用于防止 CI 超时）
   AI_REASONING_EFFORT  可选传给兼容网关的 reasoning_effort（默认 none；留空则不传）
 """
@@ -153,14 +154,17 @@ def discover_models(api_key: str, base_url: str) -> list[str]:
 
 
 def _extract_json_array(content: str) -> list | None:
-    """剥离思考标签并安全提取第一个合法 JSON 数组。"""
+    """剥离思考标签并提取合法 JSON 数组；若流在末尾截断，抢救已完整输出的元素对象。"""
     cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
     decoder = json.JSONDecoder()
     pos = 0
+    first_bracket = -1
     while True:
         idx = cleaned.find("[", pos)
         if idx < 0:
-            return None
+            break
+        if first_bracket < 0:
+            first_bracket = idx
         try:
             parsed, _ = decoder.raw_decode(cleaned, idx)
             if isinstance(parsed, list):
@@ -168,6 +172,25 @@ def _extract_json_array(content: str) -> list | None:
         except ValueError:
             pass
         pos = idx + 1
+
+    # 末尾截断兜底：从第一个 '[' 之后逐个抢救完整 JSON 对象
+    if first_bracket >= 0:
+        objs: list[dict] = []
+        p = first_bracket + 1
+        while True:
+            oi = cleaned.find("{", p)
+            if oi < 0:
+                break
+            try:
+                obj, end = decoder.raw_decode(cleaned, oi)
+                if isinstance(obj, dict) and isinstance(obj.get("id"), str):
+                    objs.append(obj)
+                p = end
+            except ValueError:
+                p = oi + 1
+        if objs:
+            return objs
+    return None
 
 
 def call_llm(
@@ -211,7 +234,7 @@ def call_llm(
                     url,
                     headers=headers,
                     json=payload,
-                    timeout=(15, 45),
+                    timeout=(20, 90),
                     stream=True,
                 )
                 if r.status_code == 400:
@@ -240,29 +263,33 @@ def call_llm(
 
                 ctype = (r.headers.get("Content-Type") or "").lower()
                 finish_reason = None
+                chunks: list[str] = []
+                stream_err: Exception | None = None
                 if "text/event-stream" in ctype:
-                    chunks: list[str] = []
-                    for raw_line in r.iter_lines(chunk_size=1, decode_unicode=False):
-                        if not raw_line:
-                            continue
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            ev = json.loads(data_str)
-                        except ValueError:
-                            continue
-                        choices = ev.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        if delta.get("content"):
-                            chunks.append(delta["content"])
-                        if choices[0].get("finish_reason"):
-                            finish_reason = choices[0]["finish_reason"]
+                    try:
+                        for raw_line in r.iter_lines(chunk_size=1, decode_unicode=False):
+                            if not raw_line:
+                                continue
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                ev = json.loads(data_str)
+                            except ValueError:
+                                continue
+                            choices = ev.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            if delta.get("content"):
+                                chunks.append(delta["content"])
+                            if choices[0].get("finish_reason"):
+                                finish_reason = choices[0]["finish_reason"]
+                    except requests.RequestException as e:
+                        stream_err = e
                     content = "".join(chunks)
                 else:
                     body = r.json()
@@ -274,11 +301,14 @@ def call_llm(
                 elapsed = time.monotonic() - t0
                 parsed = _extract_json_array(content)
                 if parsed is None:
+                    if stream_err is not None:
+                        raise stream_err
                     print(f"  [{model}] No JSON array ({elapsed:.1f}s, finish_reason={finish_reason}): {content[:160]}",
                           file=sys.stderr, flush=True)
                     time.sleep(2 * (attempt + 1))
                     continue
-                print(f"  [{model}] OK ({elapsed:.1f}s, {len(parsed)} items)", file=sys.stderr, flush=True)
+                tag = f"partial after {type(stream_err).__name__}" if stream_err else f"finish_reason={finish_reason}"
+                print(f"  [{model}] OK ({elapsed:.1f}s, {len(parsed)} items, {tag})", file=sys.stderr, flush=True)
                 return parsed
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"  [{model}] error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
@@ -417,6 +447,16 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        return default
+    try:
+        return float(val)
+    except ValueError:
+        return default
+
+
 def _process_batch(
     batch_idx: int,
     batch: list[dict],
@@ -452,8 +492,10 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="AI enrichment for Wikipedia-only entries")
     parser.add_argument("--limit", type=int, default=_env_int("AI_MAX_ITEMS", 300),
                         help="Max items to process (0 = unlimited)")
-    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 10))
-    parser.add_argument("--workers", type=int, default=_env_int("AI_CONCURRENCY", 4))
+    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 50))
+    parser.add_argument("--workers", type=int, default=_env_int("AI_CONCURRENCY", 1))
+    parser.add_argument("--sleep", type=float, default=_env_float("AI_SLEEP_SECONDS", 2.0),
+                        help="Polite delay in seconds between serial batches")
     parser.add_argument("--max-minutes", type=int, default=_env_int("AI_MAX_MINUTES", 45),
                         help="Stop gracefully after N minutes so CI can commit progress (0 = unlimited)")
     parser.add_argument("--reasoning-effort", default=os.environ.get("AI_REASONING_EFFORT", "none").strip())
@@ -518,6 +560,8 @@ def main() -> int:
                     while next_idx < total_batches and len(in_flight) < workers:
                         if deadline is not None and time.monotonic() >= deadline:
                             break
+                        if workers == 1 and next_idx > 0 and args.sleep > 0:
+                            time.sleep(args.sleep)
                         b = batches[next_idx]
                         fut = pool.submit(
                             _process_batch, next_idx + 1, b, api_key, base_url, models, args.reasoning_effort,

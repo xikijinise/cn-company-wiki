@@ -73,6 +73,7 @@ jobs:
           AI_MAX_ITEMS: ${{ inputs.ai_limit != '' && inputs.ai_limit || vars.AI_MAX_ITEMS }}
           AI_BATCH_SIZE: ${{ vars.AI_BATCH_SIZE }}
           AI_CONCURRENCY: ${{ vars.AI_CONCURRENCY }}
+          AI_SLEEP_SECONDS: ${{ vars.AI_SLEEP_SECONDS }}
           AI_MAX_MINUTES: ${{ vars.AI_MAX_MINUTES }}
         run: |
           pip install -q -r scripts/requirements.txt
