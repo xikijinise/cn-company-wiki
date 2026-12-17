@@ -10,10 +10,10 @@
   AI_API_KEY           必填（未设置时自动跳过并返回 0）
   AI_BASE_URL          默认 https://openrouter.ai/api/v1
   AI_MODEL             模型名（支持逗号分隔多个备选模型；OpenRouter 下自动追加免费回退模型）
-  AI_MAX_ITEMS         单次最多处理条数（默认 300；设为 0 表示不限制）
-  AI_BATCH_SIZE        每批条数（默认 50，按次计费网关可在 <128K 输入内尽量合批省次数）
-  AI_CONCURRENCY       并发请求数（默认 1，单线程串行防触发风控）
-  AI_SLEEP_SECONDS     串行每批间隔秒数（默认 2.0）
+  AI_MAX_ITEMS         单次最多处理条数（默认 0，表示不限制直到清完或触发时长上限）
+  AI_BATCH_SIZE        每批条数（默认 50，实测稳跑 50/50 且输入远低于 128K 按次门槛）
+  AI_CONCURRENCY       并发请求数（默认 6，连续线程池持续吞吐）
+  AI_SLEEP_SECONDS     串行每批间隔秒数（默认 0.0）
   AI_MAX_MINUTES       单次运行最长分钟数（默认 45；设为 0 表示不限制，用于防止 CI 超时）
   AI_REASONING_EFFORT  可选传给兼容网关的 reasoning_effort（默认 none；留空则不传）
 """
@@ -24,6 +24,7 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -75,8 +76,39 @@ SYSTEM_PROMPT = """你是一个严谨的中国企业与机构数据清洗助手�
 5. 只输出合法 JSON 数组，不要输出任何额外解释或 markdown 代码块。"""
 
 
-def fetch_extracts(records: list[dict]) -> dict[str, str]:
-    """用 MediaWiki API 批量拉取导言纯文本（每批 20 篇，只取前 240 字）。"""
+def _fetch_intro_chunk(lang: str, titles: list[str], todo: dict[str, list[str]]) -> dict[str, str]:
+    """拉取单个 MediaWiki 20 篇批次的导言纯文本。"""
+    session = fw.get_session()
+    data = fw.api_get(session, lang, {
+        "action": "query",
+        "titles": "|".join(titles),
+        "prop": "extracts",
+        "exintro": "1",
+        "explaintext": "1",
+        "exchars": "240",
+        "redirects": "1",
+    })
+    if not data:
+        return {}
+    out: dict[str, str] = {}
+    q = data.get("query", {})
+    alias: dict[str, str] = {}
+    for k in ("normalized", "redirects"):
+        for x in q.get(k, []):
+            alias[x["to"]] = alias.get(x["from"], x["from"])
+    for p in q.get("pages", []):
+        ext = (p.get("extract") or "").strip()
+        if not ext:
+            continue
+        orig = alias.get(p["title"], p["title"])
+        cleaned = re.sub(r"\s+", " ", ext)[:240]
+        for cid in todo.get(orig, []) or todo.get(p["title"], []):
+            out[cid] = cleaned
+    return out
+
+
+def fetch_extracts(records: list[dict], max_workers: int = 12) -> dict[str, str]:
+    """并发批量拉取导言纯文本（每批 20 篇，只取前 240 字）。"""
     extracts: dict[str, str] = {}
     for lang, field in (("zh", "zhwiki"), ("en", "enwiki")):
         todo: dict[str, list[str]] = {}
@@ -89,32 +121,17 @@ def fetch_extracts(records: list[dict]) -> dict[str, str]:
             title = unquote(path.split("/wiki/", 1)[1]).replace("_", " ")
             todo.setdefault(title, []).append(c["id"])
         titles = list(todo)
-        session = fw.get_session()
-        for i in range(0, len(titles), 20):
-            batch = titles[i:i + 20]
-            data = fw.api_get(session, lang, {
-                "action": "query",
-                "titles": "|".join(batch),
-                "prop": "extracts",
-                "exintro": "1",
-                "explaintext": "1",
-                "exchars": "240",
-                "redirects": "1",
-            })
-            if not data:
-                continue
-            q = data.get("query", {})
-            alias: dict[str, str] = {}
-            for k in ("normalized", "redirects"):
-                for x in q.get(k, []):
-                    alias[x["to"]] = alias.get(x["from"], x["from"])
-            for p in q.get("pages", []):
-                ext = (p.get("extract") or "").strip()
-                if not ext:
-                    continue
-                orig = alias.get(p["title"], p["title"])
-                for cid in todo.get(orig, []) or todo.get(p["title"], []):
-                    extracts[cid] = re.sub(r"\s+", " ", ext)[:240]
+        if not titles:
+            continue
+        chunks = [titles[i:i + 20] for i in range(0, len(titles), 20)]
+        workers = min(max(1, max_workers), len(chunks))
+        if workers == 1:
+            for chunk in chunks:
+                extracts.update(_fetch_intro_chunk(lang, chunk, todo))
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for res in pool.map(lambda b: _fetch_intro_chunk(lang, b, todo), chunks):
+                    extracts.update(res)
     return extracts
 
 
@@ -139,7 +156,7 @@ def discover_models(api_key: str, base_url: str) -> list[str]:
         ids = [m["id"] for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
         skip_kw = ("embed", "rerank", "whisper", "tts", "dall-e", "flux", "image", "audio", "moderation", "asr", "realtime")
         chat_ids = [m for m in ids if not any(k in m.lower() for k in skip_kw)]
-        prefer = ("glm", "deepseek", "qwen", "minimax", "kimi", "step", "gemini", "gpt-4o", "claude")
+        prefer = ("qwen3.6", "glm", "deepseek", "qwen", "minimax", "kimi", "step", "gemini", "gpt-4o", "claude")
         chat_ids.sort(key=lambda m: (
             next((i for i, kw in enumerate(prefer) if kw in m.lower()), len(prefer)),
             "flash" not in m.lower() and "mini" not in m.lower() and "turbo" not in m.lower(),
@@ -215,7 +232,8 @@ def call_llm(
 
     for model in models:
         use_effort = reasoning_effort
-        for attempt in range(5):
+        for attempt in range(8):
+            wait_s = min(0.6 * (attempt + 1), 3.0) + random.uniform(0.05, 0.45)
             try:
                 t0 = time.monotonic()
                 payload: dict = {
@@ -234,7 +252,7 @@ def call_llm(
                     url,
                     headers=headers,
                     json=payload,
-                    timeout=(20, 90),
+                    timeout=(15, 60),
                     stream=True,
                 )
                 if r.status_code == 400:
@@ -248,13 +266,13 @@ def call_llm(
                         print(f"  [{model}] transient HTTP 400 (relay key glitch), retrying…",
                               file=sys.stderr, flush=True)
                         r.close()
-                        time.sleep(2 * (attempt + 1))
+                        time.sleep(wait_s)
                         continue
                 if r.status_code in retryable:
-                    print(f"  [{model}] HTTP {r.status_code} ({time.monotonic() - t0:.1f}s), backing off…",
+                    print(f"  [{model}] HTTP {r.status_code} ({time.monotonic() - t0:.1f}s), retrying…",
                           file=sys.stderr, flush=True)
                     r.close()
-                    time.sleep(2 * (attempt + 1))
+                    time.sleep(wait_s)
                     continue
                 if r.status_code >= 400:
                     print(f"  [{model}] HTTP {r.status_code}: {r.text[:200]}", file=sys.stderr, flush=True)
@@ -305,14 +323,14 @@ def call_llm(
                         raise stream_err
                     print(f"  [{model}] No JSON array ({elapsed:.1f}s, finish_reason={finish_reason}): {content[:160]}",
                           file=sys.stderr, flush=True)
-                    time.sleep(2 * (attempt + 1))
+                    time.sleep(wait_s)
                     continue
                 tag = f"partial after {type(stream_err).__name__}" if stream_err else f"finish_reason={finish_reason}"
                 print(f"  [{model}] OK ({elapsed:.1f}s, {len(parsed)} items, {tag})", file=sys.stderr, flush=True)
                 return parsed
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"  [{model}] error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-                time.sleep(2 * (attempt + 1))
+                time.sleep(wait_s)
     return None
 
 
@@ -460,22 +478,23 @@ def _env_float(name: str, default: float) -> float:
 def _process_batch(
     batch_idx: int,
     batch: list[dict],
+    extracts: dict[str, str],
     api_key: str,
     base_url: str,
     models: list[str],
     reasoning_effort: str,
 ) -> tuple[int, list[dict], dict[str, dict] | None]:
-    extracts = fetch_extracts(batch)
-    req_items = [
-        {
-            "id": c["id"],
-            "name": c.get("zh") or c.get("en") or c["id"],
-            "type_now": c.get("type"),
-            "hq": c.get("hq"),
-            "intro": extracts.get(c["id"], ""),
-        }
-        for c in batch
-    ]
+    req_items = []
+    for c in batch:
+        item: dict = {"id": c["id"], "name": c.get("zh") or c.get("en") or c["id"]}
+        if c.get("type"):
+            item["type_now"] = c["type"]
+        if c.get("hq"):
+            item["hq"] = c["hq"]
+        intro = extracts.get(c["id"], "")
+        if intro:
+            item["intro"] = intro
+        req_items.append(item)
     res = call_llm(api_key, base_url, models, req_items, reasoning_effort=reasoning_effort)
     if not res:
         return batch_idx, batch, None
@@ -488,13 +507,103 @@ def _process_batch(
     return batch_idx, batch, parsed_map
 
 
+def _run_batch_pool(
+    batches: list[list[dict]],
+    extracts: dict[str, str],
+    cache: dict[str, dict],
+    *,
+    api_key: str,
+    base_url: str,
+    models: list[str],
+    reasoning_effort: str,
+    workers: int,
+    sleep_s: float,
+    deadline: float | None,
+    max_minutes: int,
+    label: str,
+) -> int:
+    total_batches = len(batches)
+    total_items = sum(len(b) for b in batches)
+    done_items = 0
+    consecutive_failures = 0
+    next_idx = 0
+    in_flight: dict = {}
+    t_pool = time.monotonic()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        def submit_more() -> None:
+            nonlocal next_idx
+            while next_idx < total_batches and len(in_flight) < workers:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+                if next_idx > 0:
+                    if workers == 1 and sleep_s > 0:
+                        time.sleep(sleep_s)
+                    elif next_idx < workers:
+                        # 错峰微延迟起池，避免同毫秒并发握手撞中转限流
+                        time.sleep(0.15)
+                b = batches[next_idx]
+                fut = pool.submit(
+                    _process_batch, next_idx + 1, b, extracts, api_key, base_url, models, reasoning_effort,
+                )
+                in_flight[fut] = next_idx + 1
+                next_idx += 1
+
+        submit_more()
+        while in_flight:
+            done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+            for fut in done:
+                bidx = in_flight.pop(fut)
+                try:
+                    _, _, parsed_map = fut.result()
+                except Exception as e:
+                    print(f"  [{label}] Batch {bidx}/{total_batches} crashed: {e}", file=sys.stderr, flush=True)
+                    parsed_map = None
+                if not parsed_map:
+                    consecutive_failures += 1
+                    print(
+                        f"  [{label}] Batch {bidx}/{total_batches} failed ({consecutive_failures}/12).",
+                        file=sys.stderr, flush=True,
+                    )
+                    if consecutive_failures >= 12:
+                        print(
+                            "  Too many consecutive failures; stopping early (cache preserved).",
+                            file=sys.stderr, flush=True,
+                        )
+                        for pending in list(in_flight):
+                            pending.cancel()
+                        in_flight.clear()
+                        break
+                else:
+                    consecutive_failures = 0
+                    cache.update(parsed_map)
+                    save_cache(cache)
+                    done_items += len(parsed_map)
+                    elapsed = max(0.1, time.monotonic() - t_pool)
+                    rate = done_items / elapsed
+                    eta = (total_items - done_items) / rate if rate > 0 else 0.0
+                    print(
+                        f"  [{label}] Batch {bidx}/{total_batches}: +{len(parsed_map)} "
+                        f"({done_items}/{total_items}, {rate:.1f} items/s, eta={eta:.0f}s, cache={len(cache)})",
+                        file=sys.stderr, flush=True,
+                    )
+            if in_flight and deadline is not None and time.monotonic() >= deadline:
+                print(
+                    f"  Reached --max-minutes={max_minutes}; draining active batches (cache preserved).",
+                    file=sys.stderr, flush=True,
+                )
+            elif consecutive_failures < 12:
+                submit_more()
+    return done_items
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AI enrichment for Wikipedia-only entries")
-    parser.add_argument("--limit", type=int, default=_env_int("AI_MAX_ITEMS", 300),
+    parser.add_argument("--limit", type=int, default=_env_int("AI_MAX_ITEMS", 0),
                         help="Max items to process (0 = unlimited)")
     parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 50))
-    parser.add_argument("--workers", type=int, default=_env_int("AI_CONCURRENCY", 1))
-    parser.add_argument("--sleep", type=float, default=_env_float("AI_SLEEP_SECONDS", 2.0),
+    parser.add_argument("--workers", type=int, default=_env_int("AI_CONCURRENCY", 6))
+    parser.add_argument("--sleep", type=float, default=_env_float("AI_SLEEP_SECONDS", 0.0),
                         help="Polite delay in seconds between serial batches")
     parser.add_argument("--max-minutes", type=int, default=_env_int("AI_MAX_MINUTES", 45),
                         help="Stop gracefully after N minutes so CI can commit progress (0 = unlimited)")
@@ -540,75 +649,40 @@ def main() -> int:
         todo = candidates if args.limit <= 0 else candidates[:args.limit]
         batch_size = max(1, args.batch_size)
         workers = max(1, args.workers)
-        batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
         print(
             f"AI endpoint={base_url}, models={models}, batch_size={batch_size}, workers={workers}, "
-            f"candidates={len(candidates)}, processing={len(todo)} ({len(batches)} batches, cache={len(cache)})…",
+            f"candidates={len(candidates)}, processing={len(todo)} (cache={len(cache)})…",
             file=sys.stderr, flush=True,
         )
 
-        if batches:
+        if todo:
+            t_pre = time.monotonic()
+            extracts = fetch_extracts(todo)
+            print(
+                f"Prefetched {len(extracts)}/{len(todo)} Wikipedia intros in {time.monotonic() - t_pre:.1f}s",
+                file=sys.stderr, flush=True,
+            )
             deadline = (time.monotonic() + args.max_minutes * 60) if args.max_minutes > 0 else None
-            total_batches = len(batches)
-            consecutive_failures = 0
-            next_idx = 0
-            in_flight: dict = {}
-
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                def submit_more() -> None:
-                    nonlocal next_idx
-                    while next_idx < total_batches and len(in_flight) < workers:
-                        if deadline is not None and time.monotonic() >= deadline:
-                            break
-                        if workers == 1 and next_idx > 0 and args.sleep > 0:
-                            time.sleep(args.sleep)
-                        b = batches[next_idx]
-                        fut = pool.submit(
-                            _process_batch, next_idx + 1, b, api_key, base_url, models, args.reasoning_effort,
-                        )
-                        in_flight[fut] = next_idx + 1
-                        next_idx += 1
-
-                submit_more()
-                while in_flight:
-                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        bidx = in_flight.pop(fut)
-                        try:
-                            _, _, parsed_map = fut.result()
-                        except Exception as e:
-                            print(f"  Batch {bidx}/{total_batches} crashed: {e}", file=sys.stderr, flush=True)
-                            parsed_map = None
-                        if not parsed_map:
-                            consecutive_failures += 1
-                            print(
-                                f"  Batch {bidx}/{total_batches} failed ({consecutive_failures}/5).",
-                                file=sys.stderr, flush=True,
-                            )
-                            if consecutive_failures >= 5:
-                                print(
-                                    "  Too many consecutive failures; stopping early (cache preserved).",
-                                    file=sys.stderr, flush=True,
-                                )
-                                for pending in list(in_flight):
-                                    pending.cancel()
-                                in_flight.clear()
-                                break
-                        else:
-                            consecutive_failures = 0
-                            cache.update(parsed_map)
-                            save_cache(cache)
-                            print(
-                                f"  Batch {bidx}/{total_batches}: +{len(parsed_map)} cached (total={len(cache)})",
-                                file=sys.stderr, flush=True,
-                            )
-                    if in_flight and deadline is not None and time.monotonic() >= deadline:
-                        print(
-                            f"  Reached --max-minutes={args.max_minutes}; draining active batches (cache preserved).",
-                            file=sys.stderr, flush=True,
-                        )
-                    elif consecutive_failures < 5:
-                        submit_more()
+            batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
+            _run_batch_pool(
+                batches, extracts, cache,
+                api_key=api_key, base_url=base_url, models=models,
+                reasoning_effort=args.reasoning_effort, workers=workers,
+                sleep_s=args.sleep, deadline=deadline, max_minutes=args.max_minutes, label="pass1",
+            )
+            # 对偶发漏返回或失败批自动折半拆批做 1 次补漏清扫
+            left = [c for c in todo if c["id"] not in cache]
+            if left and (deadline is None or time.monotonic() < deadline):
+                sweep_size = max(10, min(25, batch_size // 2) if batch_size > 20 else batch_size)
+                sweep_batches = [left[i:i + sweep_size] for i in range(0, len(left), sweep_size)]
+                print(f"Sweeping {len(left)} remaining items ({len(sweep_batches)} batches, size={sweep_size})…",
+                      file=sys.stderr, flush=True)
+                _run_batch_pool(
+                    sweep_batches, extracts, cache,
+                    api_key=api_key, base_url=base_url, models=models,
+                    reasoning_effort=args.reasoning_effort, workers=workers,
+                    sleep_s=args.sleep, deadline=deadline, max_minutes=args.max_minutes, label="sweep",
+                )
 
     updated, stats = apply_cache(records, cache)
     payload["companies"] = updated
