@@ -1,35 +1,47 @@
 #!/usr/bin/env python3
-"""用 OpenAI 兼容的 LLM API（默认 OpenRouter 免费模型）对 Wikipedia 独有条目做语义清洗与字段补全。
+"""用 OpenAI 兼容的 LLM API 对 Wikipedia 独有条目做语义清洗与字段补全。
 
 功能：
 1. 判别条目是否真实企业/机构（剔除展品、武器、概念、人物、事件等非机构噪音）并精准归类；
-2. 从维基百科导言纯文本中语义抽取缺失的 province / city / founded / industry；
+2. 从维基百科导言纯文本中语义抽取缺失的 province / city / founded / dissolved / industry；
 3. 结果按 id 持久化缓存在 data/ai_cache.json，每次只处理未缓存的新条目，每批落盘防中断。
 
 环境变量：
-  AI_API_KEY   必填（未设置时自动跳过并返回 0）
-  AI_BASE_URL  默认 https://openrouter.ai/api/v1
-  AI_MODEL     默认 google/gemma-4-26b-a4b-it:free
-  AI_MAX_ITEMS 单次最多处理条数（默认 300，防止触发免费层每日上限）
+  AI_API_KEY           必填（未设置时自动跳过并返回 0）
+  AI_BASE_URL          默认 https://openrouter.ai/api/v1
+  AI_MODEL             模型名（支持逗号分隔多个备选模型；OpenRouter 下自动追加免费回退模型）
+  AI_MAX_ITEMS         单次最多处理条数（默认 300；设为 0 表示不限制）
+  AI_BATCH_SIZE        每批条数（默认 10）
+  AI_CONCURRENCY       并发请求数（默认 4）
+  AI_MAX_MINUTES       单次运行最长分钟数（默认 45；设为 0 表示不限制，用于防止 CI 超时）
+  AI_REASONING_EFFORT  可选传给兼容网关的 reasoning_effort（默认 none；留空则不传）
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 import requests
+import urllib3.util.connection
+
+# 部分环境无公网 IPv6 路由，禁用 IPv6 避免请求挂起
+urllib3.util.connection.HAS_IPV6 = False
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import fetch_wikipedia as fw
+
+_LLM_TLS = threading.local()
 
 WD_PATH = ROOT / "data" / "companies.json"
 MERGED_PATH = ROOT / "data" / "companies-merged.json"
@@ -105,58 +117,169 @@ def fetch_extracts(records: list[dict]) -> dict[str, str]:
     return extracts
 
 
-def call_llm(api_key: str, base_url: str, models: list[str], items: list[dict]) -> list[dict] | None:
-    """调用 OpenAI 兼容 chat/completions 接口，支持多模型回退与 JSON 提取。"""
+def get_llm_session() -> requests.Session:
+    s = getattr(_LLM_TLS, "session", None)
+    if s is None:
+        s = requests.Session()
+        _LLM_TLS.session = s
+    return s
+
+
+def discover_models(api_key: str, base_url: str) -> list[str]:
+    """向 OpenAI 兼容网关请求 /models，返回可用的对话模型 ID 列表。"""
+    url = base_url.rstrip("/") + "/models"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    try:
+        r = get_llm_session().get(url, headers=headers, timeout=20)
+        if r.status_code != 200:
+            print(f"  [/models] HTTP {r.status_code}: {r.text[:160]}", file=sys.stderr, flush=True)
+            return []
+        data = r.json().get("data") or []
+        ids = [m["id"] for m in data if isinstance(m, dict) and isinstance(m.get("id"), str)]
+        skip_kw = ("embed", "rerank", "whisper", "tts", "dall-e", "flux", "image", "audio", "moderation", "asr", "realtime")
+        chat_ids = [m for m in ids if not any(k in m.lower() for k in skip_kw)]
+        prefer = ("glm", "deepseek", "qwen", "minimax", "kimi", "step", "gemini", "gpt-4o", "claude")
+        chat_ids.sort(key=lambda m: (
+            next((i for i, kw in enumerate(prefer) if kw in m.lower()), len(prefer)),
+            "flash" not in m.lower() and "mini" not in m.lower() and "turbo" not in m.lower(),
+            m,
+        ))
+        print(f"  Discovered {len(chat_ids)} chat models from /models (top 8: {', '.join(chat_ids[:8])})",
+              file=sys.stderr, flush=True)
+        return chat_ids[:8]
+    except (requests.RequestException, ValueError) as e:
+        print(f"  [/models] error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+        return []
+
+
+def _extract_json_array(content: str) -> list | None:
+    """剥离思考标签并安全提取第一个合法 JSON 数组。"""
+    cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = cleaned.find("[", pos)
+        if idx < 0:
+            return None
+        try:
+            parsed, _ = decoder.raw_decode(cleaned, idx)
+            if isinstance(parsed, list):
+                return parsed
+        except ValueError:
+            pass
+        pos = idx + 1
+
+
+def call_llm(
+    api_key: str,
+    base_url: str,
+    models: list[str],
+    items: list[dict],
+    reasoning_effort: str = "none",
+) -> list[dict] | None:
+    """调用 OpenAI 兼容 chat/completions 接口（SSE 流式防超时），支持多模型回退与 JSON 提取。"""
     url = base_url.rstrip("/") + "/chat/completions"
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
-        "HTTP-Referer": "https://github.com/xikijinise/cn-company-wiki",
-        "X-Title": "cn-company-wiki",
     }
+    if "openrouter.ai" in urlparse(base_url).netloc.lower():
+        headers["HTTP-Referer"] = "https://github.com/xikijinise/cn-company-wiki"
+        headers["X-Title"] = "cn-company-wiki"
     user_content = json.dumps(items, ensure_ascii=False, separators=(",", ":"))
-    session = fw.get_session()
+    session = get_llm_session()
+    retryable = (429, 500, 502, 503, 504, 520, 521, 522, 524)
 
     for model in models:
-        for attempt in range(3):
+        use_effort = reasoning_effort
+        for attempt in range(5):
             try:
+                t0 = time.monotonic()
+                payload: dict = {
+                    "model": model,
+                    "temperature": 0,
+                    "stream": True,
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": user_content},
+                    ],
+                }
+                if use_effort:
+                    payload["reasoning_effort"] = use_effort
+
                 r = session.post(
                     url,
                     headers=headers,
-                    json={
-                        "model": model,
-                        "temperature": 0,
-                        "messages": [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": user_content},
-                        ],
-                    },
-                    timeout=90,
+                    json=payload,
+                    timeout=(15, 45),
+                    stream=True,
                 )
-                if r.status_code in (429, 502, 503, 504):
-                    print(f"  [{model}] HTTP {r.status_code}, backing off…", file=sys.stderr, flush=True)
-                    time.sleep(3 * (attempt + 1))
+                if r.status_code == 400 and use_effort and "reasoning" in r.text.lower():
+                    r.close()
+                    use_effort = ""
+                    continue
+                if r.status_code in retryable:
+                    print(f"  [{model}] HTTP {r.status_code} ({time.monotonic() - t0:.1f}s), backing off…",
+                          file=sys.stderr, flush=True)
+                    r.close()
+                    time.sleep(2 * (attempt + 1))
                     continue
                 if r.status_code >= 400:
                     print(f"  [{model}] HTTP {r.status_code}: {r.text[:200]}", file=sys.stderr, flush=True)
+                    r.close()
                     break
-                content = r.json()["choices"][0]["message"]["content"] or ""
-                # 剥离可能的 ```json ... ``` 包裹或思考标签
-                content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-                m = re.search(r"\[.*\]", content, flags=re.S)
-                if not m:
-                    print(f"  [{model}] No JSON array in output: {content[:160]}", file=sys.stderr, flush=True)
+
+                ctype = (r.headers.get("Content-Type") or "").lower()
+                finish_reason = None
+                if "text/event-stream" in ctype:
+                    chunks: list[str] = []
+                    for raw_line in r.iter_lines(chunk_size=1, decode_unicode=False):
+                        if not raw_line:
+                            continue
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        choices = ev.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content"):
+                            chunks.append(delta["content"])
+                        if choices[0].get("finish_reason"):
+                            finish_reason = choices[0]["finish_reason"]
+                    content = "".join(chunks)
+                else:
+                    body = r.json()
+                    choice = body["choices"][0]
+                    content = choice["message"].get("content") or ""
+                    finish_reason = choice.get("finish_reason")
+                r.close()
+
+                elapsed = time.monotonic() - t0
+                parsed = _extract_json_array(content)
+                if parsed is None:
+                    print(f"  [{model}] No JSON array ({elapsed:.1f}s, finish_reason={finish_reason}): {content[:160]}",
+                          file=sys.stderr, flush=True)
+                    time.sleep(2 * (attempt + 1))
                     continue
-                parsed = json.loads(m.group(0))
-                if isinstance(parsed, list):
-                    return parsed
+                print(f"  [{model}] OK ({elapsed:.1f}s, {len(parsed)} items)", file=sys.stderr, flush=True)
+                return parsed
             except (requests.RequestException, ValueError, KeyError) as e:
                 print(f"  [{model}] error: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-                time.sleep(3 * (attempt + 1))
+                time.sleep(2 * (attempt + 1))
     return None
 
 
 def validate_entry(raw: dict) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
     cid = raw.get("id")
     if not isinstance(cid, str) or not cid:
         return None
@@ -169,6 +292,11 @@ def validate_entry(raw: dict) -> dict | None:
         prov, c2 = fw.match_location(prov, allow_hmt=True)
         if not city and c2:
             city = c2
+    if prov not in VALID_PROVS and isinstance(city, str):
+        p2, c2 = fw.match_location(city, allow_hmt=True)
+        if p2:
+            prov = p2
+            city = c2 or city
     if prov not in VALID_PROVS:
         prov = None
     if prov in fw.HMT_PROVINCES:
@@ -227,7 +355,9 @@ def load_cache() -> dict[str, dict]:
 
 def save_cache(cache: dict[str, dict]) -> None:
     CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    CACHE_PATH.write_text(json.dumps(cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp_path = CACHE_PATH.with_suffix(".json.tmp")
+    tmp_path.write_text(json.dumps(cache, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    tmp_path.replace(CACHE_PATH)
 
 
 def apply_cache(records: list[dict], cache: dict[str, dict]) -> tuple[list[dict], dict[str, int]]:
@@ -268,10 +398,56 @@ def apply_cache(records: list[dict], cache: dict[str, dict]) -> tuple[list[dict]
     return out, stats
 
 
+def _env_int(name: str, default: int) -> int:
+    val = os.environ.get(name, "").strip()
+    if not val:
+        return default
+    try:
+        return int(val)
+    except ValueError:
+        return default
+
+
+def _process_batch(
+    batch_idx: int,
+    batch: list[dict],
+    api_key: str,
+    base_url: str,
+    models: list[str],
+    reasoning_effort: str,
+) -> tuple[int, list[dict], dict[str, dict] | None]:
+    extracts = fetch_extracts(batch)
+    req_items = [
+        {
+            "id": c["id"],
+            "name": c.get("zh") or c.get("en") or c["id"],
+            "type_now": c.get("type"),
+            "hq": c.get("hq"),
+            "intro": extracts.get(c["id"], ""),
+        }
+        for c in batch
+    ]
+    res = call_llm(api_key, base_url, models, req_items, reasoning_effort=reasoning_effort)
+    if not res:
+        return batch_idx, batch, None
+    batch_ids = {x["id"] for x in batch}
+    parsed_map: dict[str, dict] = {}
+    for raw in res:
+        v = validate_entry(raw)
+        if v and raw["id"] in batch_ids:
+            parsed_map[raw["id"]] = v
+    return batch_idx, batch, parsed_map
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="AI enrichment for Wikipedia-only entries")
-    parser.add_argument("--limit", type=int, default=int(os.environ.get("AI_MAX_ITEMS", "300")))
-    parser.add_argument("--batch-size", type=int, default=100)
+    parser.add_argument("--limit", type=int, default=_env_int("AI_MAX_ITEMS", 300),
+                        help="Max items to process (0 = unlimited)")
+    parser.add_argument("--batch-size", type=int, default=_env_int("AI_BATCH_SIZE", 10))
+    parser.add_argument("--workers", type=int, default=_env_int("AI_CONCURRENCY", 4))
+    parser.add_argument("--max-minutes", type=int, default=_env_int("AI_MAX_MINUTES", 45),
+                        help="Stop gracefully after N minutes so CI can commit progress (0 = unlimited)")
+    parser.add_argument("--reasoning-effort", default=os.environ.get("AI_REASONING_EFFORT", "none").strip())
     parser.add_argument("--apply-only", action="store_true", help="Only apply existing data/ai_cache.json")
     args = parser.parse_args()
 
@@ -290,8 +466,16 @@ def main() -> int:
             return 0
 
         base_url = os.environ.get("AI_BASE_URL", DEFAULT_BASE_URL).strip() or DEFAULT_BASE_URL
-        env_model = os.environ.get("AI_MODEL", "").strip()
-        models = [env_model] + [m for m in FALLBACK_FREE_MODELS if m != env_model] if env_model else FALLBACK_FREE_MODELS
+        is_openrouter = "openrouter.ai" in urlparse(base_url).netloc.lower()
+        env_models = [m.strip() for m in os.environ.get("AI_MODEL", "").split(",") if m.strip()]
+        if is_openrouter:
+            models = env_models + [m for m in FALLBACK_FREE_MODELS if m not in env_models]
+        else:
+            models = list(env_models) or discover_models(api_key, base_url)
+
+        if not models:
+            print(f"No models configured or discovered for {base_url}; skipping.", file=sys.stderr)
+            return 0
 
         wd_ids = {c["id"] for c in json.loads(WD_PATH.read_text(encoding="utf-8"))["companies"]} if WD_PATH.exists() else set()
         # 优先处理 Wikipedia 独有且缺省市 / 缺年份 / 疑似噪音的条目
@@ -302,39 +486,76 @@ def main() -> int:
             bool(c.get("website")),
             c.get("hmt", False),
         ))
-        todo = candidates[:args.limit]
-        print(f"AI candidates={len(candidates)}, processing {len(todo)} (cache={len(cache)})…", file=sys.stderr, flush=True)
+        todo = candidates if args.limit <= 0 else candidates[:args.limit]
+        batch_size = max(1, args.batch_size)
+        workers = max(1, args.workers)
+        batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
+        print(
+            f"AI endpoint={base_url}, models={models}, batch_size={batch_size}, workers={workers}, "
+            f"candidates={len(candidates)}, processing={len(todo)} ({len(batches)} batches, cache={len(cache)})…",
+            file=sys.stderr, flush=True,
+        )
 
-        if todo:
-            extracts = fetch_extracts(todo)
-            processed = 0
-            for i in range(0, len(todo), args.batch_size):
-                batch = todo[i:i + args.batch_size]
-                req_items = [
-                    {
-                        "id": c["id"],
-                        "name": c.get("zh") or c.get("en") or c["id"],
-                        "type_now": c.get("type"),
-                        "hq": c.get("hq"),
-                        "intro": extracts.get(c["id"], ""),
-                    }
-                    for c in batch
-                ]
-                res = call_llm(api_key, base_url, models, req_items)
-                if not res:
-                    print(f"  Batch {i // args.batch_size + 1} failed; stopping early (cache preserved).", file=sys.stderr, flush=True)
-                    break
-                got = 0
-                for raw in res:
-                    v = validate_entry(raw)
-                    if v and raw["id"] in {x["id"] for x in batch}:
-                        cache[raw["id"]] = v
-                        got += 1
-                save_cache(cache)
-                processed += got
-                print(f"  Batch {i // args.batch_size + 1}/{(len(todo) + args.batch_size - 1) // args.batch_size}: +{got} cached (total={len(cache)})",
-                      file=sys.stderr, flush=True)
-                time.sleep(1.5)
+        if batches:
+            deadline = (time.monotonic() + args.max_minutes * 60) if args.max_minutes > 0 else None
+            total_batches = len(batches)
+            consecutive_failures = 0
+            next_idx = 0
+            in_flight: dict = {}
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                def submit_more() -> None:
+                    nonlocal next_idx
+                    while next_idx < total_batches and len(in_flight) < workers:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
+                        b = batches[next_idx]
+                        fut = pool.submit(
+                            _process_batch, next_idx + 1, b, api_key, base_url, models, args.reasoning_effort,
+                        )
+                        in_flight[fut] = next_idx + 1
+                        next_idx += 1
+
+                submit_more()
+                while in_flight:
+                    done, _ = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        bidx = in_flight.pop(fut)
+                        try:
+                            _, _, parsed_map = fut.result()
+                        except Exception as e:
+                            print(f"  Batch {bidx}/{total_batches} crashed: {e}", file=sys.stderr, flush=True)
+                            parsed_map = None
+                        if not parsed_map:
+                            consecutive_failures += 1
+                            print(
+                                f"  Batch {bidx}/{total_batches} failed ({consecutive_failures}/5).",
+                                file=sys.stderr, flush=True,
+                            )
+                            if consecutive_failures >= 5:
+                                print(
+                                    "  Too many consecutive failures; stopping early (cache preserved).",
+                                    file=sys.stderr, flush=True,
+                                )
+                                for pending in list(in_flight):
+                                    pending.cancel()
+                                in_flight.clear()
+                                break
+                        else:
+                            consecutive_failures = 0
+                            cache.update(parsed_map)
+                            save_cache(cache)
+                            print(
+                                f"  Batch {bidx}/{total_batches}: +{len(parsed_map)} cached (total={len(cache)})",
+                                file=sys.stderr, flush=True,
+                            )
+                    if in_flight and deadline is not None and time.monotonic() >= deadline:
+                        print(
+                            f"  Reached --max-minutes={args.max_minutes}; draining active batches (cache preserved).",
+                            file=sys.stderr, flush=True,
+                        )
+                    elif consecutive_failures < 5:
+                        submit_more()
 
     updated, stats = apply_cache(records, cache)
     payload["companies"] = updated
