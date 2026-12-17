@@ -214,10 +214,19 @@ def call_llm(
                     timeout=(15, 45),
                     stream=True,
                 )
-                if r.status_code == 400 and use_effort and "reasoning" in r.text.lower():
-                    r.close()
-                    use_effort = ""
-                    continue
+                if r.status_code == 400:
+                    err_low = r.text.lower()
+                    if use_effort and "reasoning" in err_low:
+                        r.close()
+                        use_effort = ""
+                        continue
+                    # 中转网关偶发把某个上游渠道的鉴权异常透传为 400，重打可命中正常节点
+                    if "api key" in err_low:
+                        print(f"  [{model}] transient HTTP 400 (relay key glitch), retrying…",
+                              file=sys.stderr, flush=True)
+                        r.close()
+                        time.sleep(2 * (attempt + 1))
+                        continue
                 if r.status_code in retryable:
                     print(f"  [{model}] HTTP {r.status_code} ({time.monotonic() - t0:.1f}s), backing off…",
                           file=sys.stderr, flush=True)
